@@ -126,6 +126,23 @@ def _port_identity(port: Any, version: int | None) -> tuple[str, str]:
     raise PreparationError(f"port {port.id} has no IPv{version} address")
 
 
+def _data_subnet(conn: Connection, network_id: str | None, version: int | None) -> str:
+    """The provider network's single subnet of the planned IP family."""
+    if version not in (4, 6):
+        raise PreparationError(f"the data network has no valid IP family: {version}")
+    subnets = sorted(
+        str(subnet.id)
+        for subnet in conn.network.subnets(network_id=network_id, ip_version=version)
+    )
+    if not subnets:
+        raise PreparationError(f"the data network has no IPv{version} subnet")
+    if len(subnets) > 1:
+        raise PreparationError(
+            f"the data network has several IPv{version} subnets: {', '.join(subnets)}"
+        )
+    return subnets[0]
+
+
 def _parallel_create[T, R](
     items: Iterable[T], create: Callable[[T], R], sleep: Callable[[float], None]
 ) -> Generator[R]:
@@ -175,6 +192,7 @@ def provision(
     plan, config = state.plan, state.config
     trex, fio = config.workloads.trex, config.workloads.fio
     source = metadata_address(conn, plan.mgmt_network_id or "")
+    data_subnet = _data_subnet(conn, plan.network_id, plan.ip_version) if trex else ""
     volume_type = None if plan.volume_type_implicit else plan.volume_type
     volume_args = {"volume_type": volume_type} if volume_type else {}
     # Workers share these proxies; the SDK creates them lazily on first access.
@@ -214,6 +232,7 @@ def provision(
             lambda n: network.create_port(
                 name=n,
                 network_id=plan.network_id,
+                fixed_ips=[{"subnet_id": data_subnet}],
                 security_group_ids=[group.id],
                 is_port_security_enabled=True,
             ),
