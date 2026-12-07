@@ -85,13 +85,14 @@ class Image(Record):
 
 
 class Flavor(Record):
-    """Nova flavor size."""
+    """Nova flavor size, visibility and placement restrictions."""
 
     id: str
     name: str
     vcpus: int
     ram_mb: int
     disk_gb: int
+    is_public: bool = True
     restricted: bool = False
 
 

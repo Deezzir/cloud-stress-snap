@@ -301,8 +301,10 @@ def probe_openstack(
             vcpus=item.vcpus,
             ram_mb=item.ram,
             disk_gb=item.disk,
-            restricted=not item.is_public
-            or any(key.startswith(RESTRICTING_SPECS) for key in item.extra_specs or {}),
+            is_public=bool(item.is_public),
+            restricted=any(
+                key.startswith(RESTRICTING_SPECS) for key in item.extra_specs or {}
+            ),
         )
         for item in _collect(
             conn.compute.flavors(), "nova.flavors", "Nova flavors", notices

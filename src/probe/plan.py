@@ -62,8 +62,7 @@ def resolve_plan(
 ) -> tuple[RunPlan, dict[str, str]]:
     """Choose resources and, with a configuration, the fleet; return what is missing.
 
-    An override names the network, IP version, management network, image, flavor
-    or volume type; it must still pass the same checks as an automatic choice.
+    Overrides still have to meet the workload's resource requirements.
     """
     pick = overrides or {}
     plan, missing = RunPlan(), dict[str, str]()
@@ -146,18 +145,29 @@ def _pick_flavor(
     missing: dict[str, str],
     processes: int = 1,
 ) -> None:
-    """Choose the smallest flavor large enough for the guests."""
+    """Use the named flavor or choose the smallest suitable public flavor."""
     vcpus = TREX_MIN_VCPUS * processes if trex else 2
     ram_gib = 4 * processes if trex else 4
+    requested = pick.get("flavor")
+    flavors = result.openstack.flavors
+    if requested is None:
+        candidates = [f for f in flavors if f.is_public]
+    else:
+        candidates = [f for f in flavors if requested in (f.name, f.id)]
+        if not candidates:
+            missing["flavor"] = f"flavor {requested!r} not found in this project"
+            return
+        if all(f.restricted for f in candidates):
+            missing["flavor"] = f"flavor {requested!r} has host or device restrictions"
+            return
     flavor = min(
         (
             f
-            for f in result.openstack.flavors
+            for f in candidates
             if not f.restricted
             and f.vcpus >= vcpus
             and f.ram_mb >= ram_gib * 1024
             and f.disk_gb >= 20
-            and pick.get("flavor") in (None, f.name, f.id)
         ),
         key=lambda f: (f.vcpus, f.ram_mb, f.disk_gb),
         default=None,
@@ -165,12 +175,11 @@ def _pick_flavor(
     if flavor:
         plan.flavor, plan.flavor_id = flavor.name, flavor.id
     else:
+        size = f"{vcpus} vCPUs, {ram_gib} GiB RAM, 20 GB disk"
         missing["flavor"] = (
-            f"{pick['flavor']} is restricted or smaller than {vcpus} vCPUs, "
-            f"{ram_gib} GiB RAM and 20 GB disk"
-            if "flavor" in pick
-            else "no suitable default flavor found "
-            f"(minimum: {vcpus} vCPUs, {ram_gib} GiB RAM, 20 GB disk)"
+            f"flavor {requested!r} is too small (minimum: {size})"
+            if requested is not None
+            else f"no suitable default flavor found (minimum: {size})"
         )
 
 

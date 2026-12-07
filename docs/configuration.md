@@ -144,7 +144,7 @@ command line:
 | `--ip-version` | `4` or `6` on the provider network. |
 | `--network` | IPv4 overlay network for guest access, by name or ID. Defaults to `ubuntu-net`. Also available on `check`. |
 | `--image` | Guest image, used for every VM. |
-| `--flavor` | Guest flavor. |
+| `--flavor` | Guest flavor by name or ID. Automatic selection uses public flavors. You can select a private flavor available to your project. Size and placement requirements still apply. |
 | `--volume-type` | Ceph-backed Cinder volume type. |
 
 ## Examples
