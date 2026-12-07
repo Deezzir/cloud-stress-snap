@@ -1,21 +1,11 @@
-# cloud-stress run configuration. Reference: docs/configuration.md
-#
-# Copy this file into your home directory, edit it, then start a run:
-#   cloud-stress run start --config ~/stress.yaml
-#
-# Omit a workload section to disable that workload. Settings omitted from an
-# enabled section take the values shown here; a profiles list replaces the
-# default list as a whole.
+# Example: four VMs running TRex and fio. Remove a workload section to disable it.
 
-# Total measured time. Each workload divides it equally among its own profiles.
+# Measured time, excluding preparation and cleanup.
 duration: 10m
 
 placement:
-  # Total VM count, spread automatically. With trex fan-in or fan-out,
-  # focus_percent sets the share on the focus host; the rest run on other hosts.
-  # With many-to-many, VMs are spread evenly over the hosts.
+  # Use vms for automatic placement, or hosts for exact counts.
   vms: 4
-  # Or exact counts per Nova hypervisor, instead of vms:
   # hosts:
   #   node-a: 2
   #   node-b: 2
@@ -25,21 +15,12 @@ placement:
   exclude_hosts: []
 
 workloads:
-  # UDP traffic sent with TRex.
   trex:
-    # fan-in: VMs on the other hosts send to VMs on the focus host.
-    # fan-out: VMs on the focus host send to VMs on the other hosts.
-    # many-to-many: every VM sends to every other VM; no focus host.
-    # host-to-vm: explicit hypervisor sources send to VMs on other hosts.
+    # fan-in sends traffic to VMs on one host.
     mode: fan-in
-    # Hypervisor to focus on; chosen automatically when omitted.
     # focus_host: node-a
-    # Integer percentage (1-99) of placement.vms on the focus host: receivers in
-    # fan-in, senders in fan-out. Rounded up, leaving at least one VM elsewhere.
-    # Ignored with placement.hosts or many-to-many.
+    # Percentage of VMs on the focus host for fan-in or fan-out.
     focus_percent: 50
-    # Independent single-core TRex servers per sender (1-64).
-    # Each needs 3 vCPUs and 4 GiB RAM; PPS stays the total per VM.
     processes: 1
     udp_payload_bytes: 18
     udp_dst_port: 33434
@@ -51,7 +32,6 @@ workloads:
   # fio on one Ceph-backed Cinder volume per VM, written in full before use.
   fio:
     volume_size_gib: 100
-    # Jobs per VM; more than one splits the volume into separate regions.
     numjobs: 1
     profiles:
       - name: 4k-random-read

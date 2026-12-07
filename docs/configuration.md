@@ -1,19 +1,8 @@
-# Configuration reference
+# Configuration
 
-A run is described by one YAML file. The example
-[`config.yaml`](../config.yaml) supplies the default VM configuration; the snap
-ships a read-only copy at
-`/snap/cloud-stress/current/share/cloud-stress/config.yaml`.
-
-Copy it to your home directory and pass the copy:
-
-```bash
-cp /snap/cloud-stress/current/share/cloud-stress/config.yaml ~/stress.yaml
-cloud-stress run start --config ~/stress.yaml
-```
-
-The file is read and validated at `run start`. Unknown keys and invalid values
-are errors.
+Each run uses one YAML file. [`config.yaml`](../config.yaml) shows the default
+workload settings. `run start` rejects unknown keys and invalid values.
+For launch instructions, see [Run a campaign](campaigns.md).
 
 ## Top level
 
@@ -23,15 +12,9 @@ are errors.
 | `placement` | yes | Where the VMs run. |
 | `workloads` | yes | Enabled workloads; at least one of `trex` and `fio`. |
 
-Enable a workload by including its section, even empty (`fio: {}`). Omit a
-section to disable it. Enabled workloads run concurrently; fio uses the placed
-VMs, while TRex roles depend on its mode.
-
-## Defaults and profile lists
-
-A setting omitted from an enabled workload section takes the value from the
-example `config.yaml`. A `profiles` list you give replaces the default list as
-a whole; profiles are not merged. An empty `profiles` list is an error.
+Include a workload to enable it (`fio: {}` uses the defaults); omit its section
+to disable it. If both are enabled, they run concurrently. A `profiles` list
+replaces all defaults for that workload and must contain at least one profile.
 
 ## `placement`
 
@@ -44,13 +27,9 @@ a whole; profiles are not merged. An empty `profiles` list is an error.
 
 Use exactly one of `vms` and `hosts`. Counts are positive integers.
 
-Architecture names are normalized: `x86_64` is `amd64`, `aarch64` is `arm64`,
-`ppc64le` is `ppc64el`. A hypervisor whose architecture is unknown is never
-used. With `[]`, other requirements still apply: a guest image for the host's
-architecture must exist, and TRex senders need amd64.
-
-`exclude_hosts` applies to both automatic and exact placement. Explicitly
-requesting an excluded host in `hosts` or `trex.focus_host` is an error.
+VMs need a host of known architecture and a matching Ubuntu image. TRex senders
+require amd64. Host exclusions apply to VM placement, focus hosts, and explicit
+host senders. For example:
 
 ```yaml
 placement:
@@ -59,47 +38,25 @@ placement:
   exclude_hosts: [node-a, node-b.example.com]
 ```
 
-A guest image is chosen per architecture from the newest Ubuntu image. An image
-without an architecture property is treated as amd64.
-
-### Automatic placement (`vms`)
-
-- Without `trex`, VMs are spread round-robin over eligible hypervisors in name
-  order, within each hypervisor's capacity.
-- With `trex` in `fan-in` or `fan-out`, `trex.focus_percent` of the VMs run on
-  the focus host: `ceil(vms * focus_percent / 100)`, capped at `vms - 1` so
-  both groups have at least one VM. The default is 50%. The rest are spread
-  round-robin over the other eligible hypervisors, within their capacity.
-- With `trex` in `many-to-many`, VMs are spread round-robin over the eligible
-  hypervisors, within each hypervisor's capacity.
-- VM sender modes need at least two VMs on at least two eligible hypervisors.
-- With `host-to-vm`, receiver VMs are spread across eligible hypervisors with
-  a source on another host. Host sources are selected separately.
-
-### Exact placement (`hosts`)
-
-The counts are used as given; `trex.focus_percent` is ignored. A named hypervisor
-that does not exist or is not eligible is an error. With TRex VM sender modes,
-at least two hypervisors must be listed.
-
-Capacity is what Placement reports as left on each hypervisor for the flavor,
-after reserved amounts, allocation ratios and current usage. When Placement
-does not report it, capacity is unknown and not limited. The run checks the
-hypervisor of every VM after creation and fails if Nova placed a VM elsewhere.
+`vms` spreads the fleet across eligible hosts within their reported capacity.
+In `fan-in` and `fan-out`, the focus host gets its specified share first,
+rounded up and leaving at least one VM elsewhere. `hosts` sets exact counts
+instead. VM-to-VM traffic requires at least two VMs on different hypervisors.
+The run fails if Nova places a VM on a different host than planned.
 
 ## `workloads.trex`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `fan-in` | `fan-in`, `fan-out`, `many-to-many` or `host-to-vm`. |
+| `mode` | `fan-in` | Traffic layout; see the table below. |
 | `focus_host` | chosen | Hypervisor the traffic fans in to or out of; rejected with `many-to-many` or `host-to-vm`. |
 | `focus_percent` | `50` | Integer percentage, 1-99, of `placement.vms` on the focus host: receivers in `fan-in`, senders in `fan-out`. Ignored with `placement.hosts` or `many-to-many`; rejected with `host-to-vm`. |
-| `processes` | `1` | Independent single-core TRex servers per sender, integer 1-64. |
+| `processes` | `1` | TRex processes per sender, 1–64. |
 | `host_senders` | `{}` | Required for `host-to-vm`: discovered host names mapped to source settings. |
 | `udp_payload_bytes` | `18` | UDP payload size, 2-1400 bytes. |
 | `udp_dst_port` | `33434` | UDP destination port. |
 | `udp_src_ports` | `[1024, 65535]` | Range of UDP source ports. |
-| `profiles` | one profile, 100000 | List of `{pps_per_sender: <rate>}`. |
+| `profiles` | one profile at 100,000 packets/s per sender | List of `{pps_per_sender: <rate>}`. Each rate is a positive integer. |
 
 | Mode | Senders | Receivers |
 | --- | --- | --- |
@@ -108,47 +65,31 @@ hypervisor of every VM after creation and fails if Nova placed a VM elsewhere.
 | `many-to-many` | Every VM | Every other VM, including VMs on the same host |
 | `host-to-vm` | Explicit physical hosts | Every placed VM on other hypervisors |
 
-In `fan-in` and `fan-out`, without `focus_host`, the focus host is the eligible
-hypervisor with the healthiest provider link, then the first by name. With
-`hosts`, `focus_host` must be one of the listed hypervisors. `many-to-many` has
-no focus host and rejects `focus_host`.
+`pps_per_sender` is the total for one sender, shared equally among its assigned
+receivers and processes. Adding a process does not increase the target rate.
+The source port range must contain at least one port per process.
 
-`pps_per_sender` is a sender's total rate, shared equally among the receivers
-assigned to it. Every VM sends or receives, and every receiver is assigned at
-least one sender. In `many-to-many`, every VM sends and receives, and each of N
-VMs sends `pps_per_sender / (N - 1)` to each other VM.
-
-With multiple processes, that total is also divided equally among processes:
-`processes: 2` at 500000 PPS requests 250000 PPS from each process, not one
-million PPS per VM. Processes share the data interface, with separate CPU
-triples, RPC/publisher ports, runtime prefixes and source-port ranges.
-`udp_src_ports` must contain at least one port per process.
-
-VM sender modes require amd64 hypervisors carrying the provider network. The guest
-flavor needs at least 3 vCPUs and 4 GiB RAM per process, plus 20 GB disk; the smallest
-flavor that fits is chosen. This shared flavor applies to receivers too.
-For example, two processes require at least 6 vCPUs and 8 GiB RAM.
-TRex packets, IP and UDP headers included, must fit the MTU of the
-provider network and of the guest interface.
+VM sender modes need an amd64 fleet on the provider network. The guest flavor
+needs at least 3 vCPUs and 4 GiB RAM per process, plus 20 GB disk per VM. The same flavor
+applies to receivers. Packets including IP and UDP headers must fit the provider
+network and guest interface MTUs.
 
 ### Direct host sources
 
-Select sources by short or full hypervisor name. Each source needs nftables.
-The campaign reuses an existing `trex-generator` without changing its connections.
-If absent, it installs `latest/edge` and connects the four standard
-[TRex interfaces](security-reference.md#juju-access). Native `vfio` and
-`hugepages-control` connections must already be available for DPDK preflight.
+In `host-to-vm` mode, list the amd64 senders under `host_senders` by short or
+full hypervisor name. Omit `focus_host` and `focus_percent`. Sources need
+nftables and a provider VLAN with a known MTU. Receiver VMs need at least
+2 vCPUs, 4 GiB RAM, and 20 GB disk.
 
 | Key | Meaning |
 | --- | --- |
 | `backend` | `af_packet` or `dpdk`. |
 | `interface` | AF_PACKET: defaults to the healthy discovered provider link; an override must match it. DPDK: required full PCI BDF of a dedicated operator-prepared NIC/VF. |
-| `cpus` | Optional ordered IDs (master, receive, traffic per process). AF_PACKET defaults to the least-busy allowed IDs in `0–119`, sampled over one second; ties use the lowest ID. Selection does not reserve exclusive cores. |
+| `cpus` | Optional CPU IDs, three per process in master, receive, traffic order. AF_PACKET accepts available IDs from 0 to 119. Selecting CPUs does not reserve them. |
 
-Omit `focus_host` and `focus_percent`. Choose amd64 sources and a provider VLAN
-with a known MTU. Receivers need at least 2 vCPUs, 4 GiB RAM and 20 GB disk.
-Native DPDK requires one process and a dedicated, operator-prepared VFIO NIC/VF
-with at least 512 MiB of unreserved hugepages. See the snap's
+DPDK requires one process, a dedicated VFIO device, at least 512 MiB of
+unreserved hugepages, and the `vfio` and `hugepages-control` snap connections.
+See the TRex snap's
 [native device requirements](https://github.com/Deezzir/trex-snap/blob/main/docs/native.md).
 
 ```yaml
@@ -185,12 +126,12 @@ A profile has:
 The default profiles are 4k random read and random write at queue depth 4, and
 1M random read and random write at queue depth 64.
 
-## Duration and profiles
+## Timing
 
 Each workload divides `duration` equally among its own profiles, in order.
 When the duration does not divide evenly, earlier profiles get one second
-more. Every profile window must be at least 10 seconds. The 10-second warm-up
-is not part of `duration`; see [workloads and timing](campaigns.md#workloads-and-timing).
+more. Each profile needs at least 10 seconds. Preparation, volume prefill, the
+10-second warm-up, and cleanup are outside `duration`.
 
 ## Resource overrides
 

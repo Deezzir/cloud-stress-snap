@@ -1,27 +1,15 @@
 # cloud-stress
 
-A stress-testing tool for Prodstack infrastructure, distributed as a snap.
-Run TRex traffic between VMs or from hypervisors to VMs, alongside fio storage
-workloads on VMs, and view network, storage and host measurements.
+cloud-stress measures network and storage performance on Prodstack clouds.
+Run TRex traffic, fio storage workloads, or both together to see how VM storage
+performs as network traffic changes. The tool is distributed as a snap.
 
-Usage is in the snap description in `snap/snapcraft.yaml`. Runs are configured
-with a YAML file; [`config.yaml`](config.yaml) is the example.
+## Documentation
 
-## Layout
-
-| Path | Contents |
-| --- | --- |
-| `src/cloud_stress.py` | CLI |
-| `src/probe/` | Read-only discovery, fleet placement, readiness and `check` output |
-| `src/campaign/model/` | Run configuration, schedule, state and journal |
-| `src/campaign/transport/` | `juju exec` and guest SSH |
-| `src/campaign/workloads/` | TRex, fio, receive counters and samplers |
-| `src/campaign/lifecycle/` | Worker, preparation, measurement, finalization |
-| `src/campaign/report/` | Result model, graphs, text and HTML |
-
-- [Runs](docs/campaigns.md)
+- [Run a campaign](docs/campaigns.md)
 - [Configuration](docs/configuration.md)
-- [Security](docs/security-reference.md)
+- [Results](docs/results.md)
+- [Security and permissions](docs/security-reference.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## License

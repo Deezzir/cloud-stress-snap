@@ -9,64 +9,39 @@ icon: snap/gui/icon.png
 issues: https://github.com/Deezzir/cloud-stress-snap/issues
 source-code: https://github.com/Deezzir/cloud-stress-snap
 description: |
-  Stress test a Prodstack cloud.
+  Measure network and storage performance on a Prodstack cloud. Run TRex
+  network traffic and fio storage workloads separately or together.
 
-  cloud-stress checks that the cloud is ready, runs TRex network traffic and fio
-  storage load on a fleet of VMs, and reports time-series measurements of the
-  workloads, hosts and Ceph.
-
-  **How-To**
-
-  How to connect your Juju credentials:
+  Use OpenStack credentials for your test project (`OS_*` variables or a
+  `clouds.yaml` in the current directory) and a Juju login with admin access
+  to the `openstack` model. Connect the snap to Juju and check readiness.
+  The check is read-only:
 
       sudo snap connect cloud-stress:dot-local-share-juju
-
-  How to check a cloud (read-only):
-
       cloud-stress check
 
-  How to start a run from the example configuration:
+  Copy the example configuration:
 
       cp /snap/cloud-stress/current/share/cloud-stress/config.yaml ~/stress.yaml
+
+  Edit `~/stress.yaml` before starting. The example creates four VMs,
+  writes a 100 GiB volume on each, and runs both workloads for ten minutes
+  of measurement. Remove `trex` or `fio` if you need only one workload.
+
       cloud-stress run start --config ~/stress.yaml
 
-  How to follow, stop, or export a run:
+  Ctrl+C leaves the run active. Use `cloud-stress run status` to check progress
+  or `cloud-stress run stop` to end it early. By default, the run collects its
+  results and removes the cloud resources it created.
 
-      cloud-stress run status [<run-id>]
-      cloud-stress run stop
-      cloud-stress run status --json
-      cloud-stress run status [<run-id>] --html report.html
+  Once the run finishes, export its report and open `~/report.html` in a browser:
 
-  **Reference**
+      cloud-stress run status --html ~/report.html
 
-  Workloads, enabled by sections of the run configuration:
-
-  * `trex`: UDP traffic between guests or from explicit hypervisor sources to guests.
-  * `fio`: fio on a Ceph-backed Cinder volume attached to every guest.
-
-  Requirements:
-
-  * OpenStack credentials in `OS_*` variables, or a single-cloud `clouds.yaml` in the current directory or at `OS_CLIENT_CONFIG_FILE` under your home (`OS_CLOUD` selects one of several).
-  * A Juju login with admin access to the OpenStack model.
-  * Optional: a MAAS cloud credential on the Juju model, read for MAAS records.
-  * An overlay network with an IPv4 subnet for guest management.
-
-  The configuration file, kept in your home directory, sets the workloads, VM
-  placement and duration. Networks, images, flavor and volume type are chosen
-  automatically; override them with `--provider-network`, `--ip-version`,
-  `--network`, `--image`, `--flavor` and `--volume-type`.
-  Configuration reference:
-  https://github.com/Deezzir/cloud-stress-snap/blob/main/docs/configuration.md
-
-  Results include measurements, graphs and raw tool output.
-  Exit codes:
-  `0` completed, `20` failed, interrupted or not cleaned up, `30` cancelled.
-
-  Run results are stored in `/var/snap/cloud-stress/common/runs/`.
-
-  **Security**
-
-  https://github.com/Deezzir/cloud-stress-snap/blob/main/docs/security-reference.md
+  For placement, workload profiles, and resource options, see the
+  [configuration reference](https://github.com/Deezzir/cloud-stress-snap/blob/main/docs/configuration.md).
+  For help interpreting measurements, see the
+  [results reference](https://github.com/Deezzir/cloud-stress-snap/blob/main/docs/results.md).
 
 platforms:
   amd64:

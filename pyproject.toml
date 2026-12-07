@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "cloud-stress"
 version = "0.1.0"
-description = "Stress testing for Prodstack network, storage, and compute infrastructure"
+description = "Measure network and storage performance on Prodstack clouds"
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]

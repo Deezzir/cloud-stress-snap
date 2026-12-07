@@ -1,83 +1,54 @@
 # Security and permissions
 
-cloud-stress acts with the credentials of the user running it. Run it on a
-machine you trust with those credentials, and use accounts limited to the
-deployment under test.
+cloud-stress uses the OpenStack and Juju credentials of the user running it.
+Snap confinement limits access to local files; cloud permissions depend on
+those accounts.
 
 ## Snap connections
 
-Strict confinement limits local file access; it does not limit what your
-credentials allow remotely. Check what is connected:
-
-```sh
-snap connections cloud-stress
-```
+Use `snap connections cloud-stress` to see which permissions the snap has.
 
 | Connection | What it allows |
 | --- | --- |
 | `network` | Connections to deployment APIs. |
-| `network-bind` | The worker's local control socket. |
+| `network-bind` | Local communication with the run service. |
 | `shared-memory` | Shared memory private to this snap. |
 | `home` | Non-hidden files in your home directory, such as CA certificates. |
 | `dot-local-share-juju` | Juju client configuration and credentials in `~/.local/share/juju`. |
 
-Juju access needs a manual connection:
-
-```sh
-sudo snap connect cloud-stress:dot-local-share-juju
-```
-
-Run cloud-stress as the user whose client configuration it should use.
+The Juju connection is manual. See [Run a campaign](campaigns.md#check-access).
 
 ## Credentials
 
-- Client configuration and the snap's user storage can contain passwords,
-  tokens and keys. Keep them out of bug reports.
-- OpenStack configurations that disable TLS verification are rejected, and
-  password authentication requires HTTPS.
-- The MAAS endpoint and API key are read from the Juju model's cloud
-  credential (`juju show-credential --show-secrets`), so the Juju user must own
-  it. The key is used in memory only; over an `http://` endpoint it is sent
+- **OpenStack:** use `OS_*` environment variables or a `clouds.yaml` file in
+  the current directory. To use another file under your home directory, set
+  `OS_CLIENT_CONFIG_FILE`. Set `OS_CLOUD` to select among multiple clouds.
+  TLS verification is required; passwords and application credentials require HTTPS.
+- **Juju:** the account needs admin access to the OpenStack model for host
+  and Ceph operations.
+- **MAAS:** inventory is optional. To include it, the Juju user must own the
+  model's cloud credential. An HTTP MAAS endpoint transmits the API key
   unencrypted.
 
-## Juju access
+## Resources and host access
 
-`--juju-model` needs admin access to the model, which also allows changes to
-it. Without it, `check` reports the Ceph and OVS reads as issues.
+`check` reads cloud and host inventory. `run start` creates servers, network
+ports, and a security group in the selected project. fio adds a new data volume
+per VM. By default the run removes its resources after collecting results.
 
-Host commands run through `juju exec` (as `ubuntu`); `run` uses `sudo`:
+Runs use privileged access to collect measurements on the participating
+hypervisors and Ceph. Guest SSH access is restricted to the management network's
+metadata address. Receivers allow test traffic on the configured UDP port from
+the run's senders.
 
-| Command | On | Does |
-| --- | --- | --- |
-| `check` | `ceph-mon`, `ovn-chassis`, hypervisors | Read-only Ceph actions, `ceph`, `ovs-vsctl` and hardware reads. |
-| `run` | Hypervisors in the fleet and `ceph-mon` | Starts run-owned transient units and files under `/var/lib/cloud-stress/<run-id>`. |
-| `run` | Hypervisors hosting guests | Generate a run-specific SSH key locally and reach their own guests from the management network's OVN metadata namespace. The private key stays on that hypervisor. |
-| `run` with host sources | Selected source hypervisors | Reuses TRex or installs it with the four connections below. Cleanup purges only a verified run-owned installation after workloads stop and evidence is retrieved or abandoned. Workload files live under `/var/snap/trex-generator/common/cloud-stress-<run-id>`. |
-
-In TRex sender guests, `run` installs the `trex-generator` snap from the Snap
-Store with these connections:
-
-| Connection | What it allows |
-| --- | --- |
-| `network-control` | Raw packet sockets. |
-| `hardware-observe` | PCI and NIC details. |
-| `process-control` | Its own core dump filter. |
-| `system-observe` | Other running processes. |
-
-Host TRex control ports are unauthenticated. The campaign blocks non-loopback
-TCP access to them until all source processes are confirmed stopped.
-
-## OpenStack resources
-
-`run` creates a security group and, for each VM, a server, its ports
-and, with fio, a volume in your project, and deletes them during finalization.
-Guests accept SSH only from the management network's metadata address, with a
-key generated for the run, and TRex traffic only from the run's own ports.
-
-Host sources reserve unattached Neutron data ports with port security enabled.
-Receiver ingress permits the configured UDP port from each reserved `/32` or `/128`.
+TRex sender VMs need the `trex-generator` snap with `network-control`,
+`hardware-observe`, `process-control`, and `system-observe`. In `host-to-vm`
+mode the run also uses TRex on the specified hypervisors. It preserves existing
+installations and removes those it installed during cleanup. The unauthenticated
+TRex control ports on these hosts are restricted to local access during use.
 
 ## Sharing output
 
-Output contains project IDs, hostnames, IP and MAC addresses and resource IDs.
-Review text and JSON output before sharing it.
+Text, JSON, HTML reports, and raw output can identify projects, hosts, network
+addresses, and resources. Review them before sharing. Do not include credentials
+or client configuration in bug reports. [Report vulnerabilities privately](../SECURITY.md).

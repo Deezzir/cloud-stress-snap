@@ -1,114 +1,88 @@
-# Runs
+# Run a campaign
 
-A run executes TRex, fio or both with a fixed VM fleet and optional explicit
-TRex host sources. Only one run can be active.
+Use TRex to generate network traffic, fio to exercise Ceph-backed volumes, or
+both to measure storage performance under network load. Only one run can be
+active on a cloud-stress installation.
 
-## Start
+## Check access
 
-```bash
+Use an OpenStack project where you can create the test resources and a Juju
+account with admin access to the OpenStack model. Connect the installed snap
+to your Juju client:
+
+```sh
+sudo snap connect cloud-stress:dot-local-share-juju
+```
+
+Check that the cloud is ready for your workloads:
+
+```sh
 cloud-stress check
+```
+
+This is read-only. It checks the available infrastructure, not a particular
+run configuration. The default Juju model is `openstack`; use `--juju-model`
+on both `check` and `run start` to select another. See
+[Security and permissions](security-reference.md) for credential requirements.
+
+## Configure the workload
+
+Copy the example to a file you can edit:
+
+```sh
 cp /snap/cloud-stress/current/share/cloud-stress/config.yaml ~/stress.yaml
+```
+
+The example creates **four VMs and four 100 GiB data volumes**. fio writes
+each volume in full before measurement. Review `placement.vms`,
+`placement.exclude_hosts`, and `workloads.fio.volume_size_gib` before starting.
+Remove `fio` or `trex` if you need only one workload.
+
+Guests need an IPv4 overlay network and access to an Ubuntu package mirror.
+TRex also needs a VLAN provider network and Snap Store access wherever its snap
+must be installed. See [Configuration](configuration.md) for placement, traffic
+profiles, and overrides such as `--flavor`.
+
+## Start and follow the run
+
+```sh
 cloud-stress run start --config ~/stress.yaml
 ```
 
-`check` reports readiness for each workload and the resource choices for the
-first ready workload (TRex, then fio); `--full` adds inventories and
-`--json` returns structured output. `run start --full` expands the fleet and
-schedule details. Use `--verbose` (`-v`) for debug logs on `check`, `run start`,
-`run status` and `run stop`.
+The command validates your configuration, starts the run, and prints its ID and
+progress. **Ctrl+C stops following the run; the workloads continue.** To check
+progress from another terminal, use `cloud-stress run status`.
 
-See [configuration](configuration.md) for placement, profiles and resource
-overrides. VM counts are fleet totals; placement on each hypervisor is verified.
-Guests need an Ubuntu package mirror. VM TRex senders and host sources without
-`trex-generator` also need Snap Store access.
+## Export the report
 
-## Workloads and timing
+Once the report is available, export the latest run to a standalone HTML file:
 
-- **TRex:** UDP traffic over the provider network in `fan-in`, `fan-out`,
-  `many-to-many` or `host-to-vm` mode. `pps_per_sender` is the total per source,
-  shared across its receivers and `processes`. A low-rate receipt check precedes
-  measurement.
-  Receiver counters measure packets reaching the guest network stack, not
-  application delivery.
-- **fio:** direct, asynchronous I/O on one run-owned data volume per VM.
-  The device is checked against the volume identity and must be unpartitioned
-  and separate from the root disk. It is fully prefilled before measurement;
-  multiple jobs use equal, separate regions.
-- **Timing:** each workload divides `duration` equally among its own profiles.
-  A 10-second warm-up uses the first profiles. Warm-up, preparation, prefill and
-  cleanup are excluded from measured time. Workloads share a timeline but change
-  profiles independently.
-- **Failure:** an early workload or receiver-counter stop fails the run.
-
-## List and inspect
-
-```bash
-cloud-stress run list
-cloud-stress run list --json
-cloud-stress run status [<run-id>]
-cloud-stress run status [<run-id>] --full
-cloud-stress run status [<run-id>] --json
-cloud-stress run status [<run-id>] --html report.html
+```sh
+cloud-stress run status --html ~/report.html
 ```
 
-`run list` shows local runs newest first: full ID, creation time (UTC), status,
-workloads, configured VM count, duration and cleanup state. Unreadable runs warn
-on stderr without hiding readable runs. `--json` returns summary objects with
-ISO timestamps and durations in seconds.
+For an earlier run, use `cloud-stress run list` to find its ID and pass that ID
+to `run status`. Use `--json` for machine-readable output. See [Results](results.md)
+for units, comparisons, and coverage.
 
-`run status` defaults to the latest run. `--full` includes the fleet and all
-data gaps; HTML and JSON include full details. HTML charts work offline and
-support zooming and filtering by VM, job, host or counter.
+## Stop a run or retry cleanup
 
-## Results
-
-Bundles are stored in `/var/snap/cloud-stress/common/runs/<run-id>/`:
-
-| Path | Contents |
-| --- | --- |
-| `report.json` | Configuration, fleet, timeline, summaries and gaps |
-| `graphs/` | PNG graphs |
-| `metrics/` | Per-source, per-VM, per-job, host and Ceph time series |
-| `raw/` | Workload output, counters, configurations and logs |
-| `events.jsonl` | Events, commands, tool versions and clock offsets |
-
-Network rates use cumulative counters per participant: TX counts Ethernet frame
-bytes (including host VLAN tags); RX counts IP bytes. TRex process counters are
-summed per source, with individual output under
-`raw/<source>/trex/process-<index>/` and aggregate `raw/<source>/trex/flood.jsonl`.
-Host sources have stable names such as `hv001`, shown separately from VM placement.
-fio reports IOPS, bandwidth and p99 latency per job. Profile summaries use each
-participant's or job's available samples.
-Missing data stays missing; failed reads, counter resets and excessive clock
-offsets are reported as gaps.
-
-## Stop and clean up
-
-```bash
-cloud-stress run stop [<run-id>]
-cloud-stress run stop --clean [<run-id>]
+```sh
+cloud-stress run stop
 ```
 
-`stop` stops workloads or retries cleanup. Resources are deleted after evidence
-is retrieved; `--abandon-evidence` allows deletion if retrieval fails.
+This stops the active run or retries an unfinished cleanup. By default,
+cloud-stress collects results before removing the cloud resources it created.
+If collection fails, retry with `run stop`. Use `--abandon-evidence` only if
+you accept losing the results that could not be collected.
 
-`run start --retain` keeps resources after completion, failure or cancellation;
-workloads still stop and evidence is collected. `run stop --clean` deletes those
-resources. Without an ID, `stop` selects the active run, then the newest retained
-run.
+If you started with `--retain`, the cloud resources remain after the workloads
+stop. To remove them, replace `RUN_ID` with the ID from `run list`:
 
-An unsuccessful stop or evidence retrieval stays incomplete and retryable,
-including when `--retain` was requested.
-Cleanup preserves host directories without a matching run-ownership marker.
-
-```bash
-cloud-stress run delete <run-id>
+```sh
+cloud-stress run stop --clean RUN_ID
 ```
 
-`run delete` removes one run's local bundle (`runs/<run-id>/`) to reclaim disk.
-It requires the full ID and a finished run whose cleanup is `complete`; active,
-unfinished, retained, incomplete or unreadable runs are refused. Only the run's
-owner or root can delete it; cloud resources are not touched.
-
-Exit codes: `0` completed, `20` failed, interrupted or not cleaned up, `30`
-cancelled.
+To reclaim **local disk space** after cleanup, use `cloud-stress run delete RUN_ID`.
+This deletes the saved results, not cloud resources. It requires the full run ID
+and can be run only by the run owner or root.
