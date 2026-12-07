@@ -4,17 +4,24 @@ import base64
 import ipaddress
 import re
 import time
-from collections.abc import Callable
+from _thread import LockType
+from collections import deque
+from collections.abc import Callable, Generator, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import closing
+from threading import Lock
 from typing import Any
 
 import yaml
+from keystoneauth1.exceptions import Unauthorized
 from openstack import exceptions
 from openstack.connection import Connection
 
 from campaign.model import state as run_state
-from campaign.model.state import RunState
+from campaign.model.state import ResourceEntry, RunState
 from campaign.model.target import HostTarget, Target
-from constants import BUILD_TIMEOUT_S
+from constants import BUILD_TIMEOUT_S, CLOUD_RESOURCE_WORKERS
+from probe.models import VmPlan
 
 
 class PreparationError(Exception):
@@ -119,6 +126,40 @@ def _port_identity(port: Any, version: int | None) -> tuple[str, str]:
     raise PreparationError(f"port {port.id} has no IPv{version} address")
 
 
+def _parallel_create[T, R](
+    items: Iterable[T], create: Callable[[T], R], sleep: Callable[[float], None]
+) -> Generator[R]:
+    """Yield results in item order with a bounded number of creates in flight.
+
+    On failure or cancellation stop submitting, but finish and yield work
+    already in flight before raising the first error.
+    """
+    running: deque[Future[R]] = deque()
+    failure: BaseException | None = None
+    with ThreadPoolExecutor(max_workers=CLOUD_RESOURCE_WORKERS) as pool:
+        for item in items:
+            if len(running) == CLOUD_RESOURCE_WORKERS:
+                failure = running[0].exception()
+                if failure is not None:
+                    break
+                yield running.popleft().result()
+            try:
+                sleep(0)
+            except Exception as cancelled:
+                failure = cancelled
+                break
+            running.append(pool.submit(create, item))
+        while running:
+            future = running.popleft()
+            error = future.exception()
+            if error is None:
+                yield future.result()
+            elif failure is None:
+                failure = error
+    if failure is not None:
+        raise failure
+
+
 def provision(
     conn: Connection,
     state: RunState,
@@ -128,22 +169,25 @@ def provision(
 ) -> list[Target]:
     """Create the run's security group and VMs with their ports and volumes.
 
-    Calls run one after another; servers and volumes build in parallel in the
-    cloud and are awaited together.
+    A bounded number of VMs and attachments are submitted at once; servers and
+    volumes build in parallel in the cloud and are awaited together.
     """
     plan, config = state.plan, state.config
     trex, fio = config.workloads.trex, config.workloads.fio
     source = metadata_address(conn, plan.mgmt_network_id or "")
     volume_type = None if plan.volume_type_implicit else plan.volume_type
     volume_args = {"volume_type": volume_type} if volume_type else {}
+    # Workers share these proxies; the SDK creates them lazily on first access.
+    network, compute = conn.network, conn.compute
+    storage = conn.block_storage if fio else None
     group = _create(
         state,
         "security-group",
-        lambda n: conn.network.create_security_group(
+        lambda n: network.create_security_group(
             name=n, description="cloud-stress run-owned"
         ),
     )
-    conn.network.create_security_group_rule(
+    network.create_security_group_rule(
         security_group_id=group.id,
         direction="ingress",
         ethertype="IPv4",
@@ -153,7 +197,7 @@ def provision(
         remote_ip_prefix=f"{source}/32",
     )
     if trex:
-        conn.network.create_security_group_rule(
+        network.create_security_group_rule(
             security_group_id=group.id,
             direction="ingress",
             ethertype=f"IPv{plan.ip_version or 6}",
@@ -167,7 +211,7 @@ def provision(
         return _create(
             state,
             "port",
-            lambda n: conn.network.create_port(
+            lambda n: network.create_port(
                 name=n,
                 network_id=plan.network_id,
                 security_group_ids=[group.id],
@@ -193,7 +237,7 @@ def provision(
             raise PreparationError(f"source port {port.id} is unexpectedly attached")
         assert trex
         # An unbound source port need not appear in Neutron's remote-group set.
-        conn.network.create_security_group_rule(
+        network.create_security_group_rule(
             security_group_id=group.id,
             direction="ingress",
             ethertype=f"IPv{plan.ip_version}",
@@ -210,14 +254,15 @@ def provision(
     }
     hypervisors = {host.name: host.hypervisor for host in plan.hosts}
     targets, servers, volumes = state.targets, {}, {}
-    for vm in plan.vms:
+
+    def create_vm(vm: VmPlan) -> tuple[Target, str | None]:
         user_data = "#cloud-config\n" + yaml.safe_dump(
             {**guest_config, "ssh_authorized_keys": [public_keys[vm.host]]}
         )
         mgmt_port = _create(
             state,
             "mgmt-port",
-            lambda n: conn.network.create_port(
+            lambda n: network.create_port(
                 name=n, network_id=plan.mgmt_network_id, security_group_ids=[group.id]
             ),
             vm.name,
@@ -236,44 +281,50 @@ def provision(
             ),
             security_groups=[group.id],
         )
-        targets.append(target)
-        run_state.save(state)
         if trex:
             port = data_port(vm.name)
             target.port_id = port.id
             target.mac, target.address = _port_identity(port, plan.ip_version)
-            run_state.save(state)
             networks.append({"port": port.id})
+        volume_id = None
         if fio:
-            volumes[vm.name] = _create(
+            assert storage is not None
+            volume_id = _create(
                 state,
                 "volume",
-                lambda n: conn.block_storage.create_volume(
+                lambda n: storage.create_volume(
                     name=n, size=fio.volume_size_gib, **volume_args
                 ),
                 vm.name,
             ).id
-        servers[vm.name] = _create(
+        target.server_id = _create(
             state,
             "server",
-            # _create calls this at once, inside this iteration.
-            lambda n: conn.compute.create_server(
+            lambda n: compute.create_server(
                 name=n,
-                image_id=vm.image_id,  # noqa: B023
+                image_id=vm.image_id,
                 flavor_id=plan.flavor_id,
-                networks=networks,  # noqa: B023
+                networks=networks,
                 config_drive=True,
-                user_data=base64.b64encode(user_data.encode()).decode(),  # noqa: B023
-                hypervisor_hostname=hypervisors[vm.host],  # noqa: B023
+                user_data=base64.b64encode(user_data.encode()).decode(),
+                hypervisor_hostname=hypervisors[vm.host],
             ),
             vm.name,
         ).id
-        target.server_id = servers[vm.name]
-        run_state.save(state)
+        return target, volume_id
+
+    # Closing settles in-flight creates even if saving a result fails.
+    with closing(_parallel_create(plan.vms, create_vm, sleep)) as created:
+        for target, volume_id in created:
+            targets.append(target)
+            servers[target.name] = target.server_id
+            if volume_id is not None:
+                volumes[target.name] = volume_id
+            run_state.save(state)
 
     built = _wait_all(
         servers,
-        conn.compute.get_server,
+        compute.get_server,
         "ACTIVE",
         "guest",
         sleep,
@@ -286,9 +337,10 @@ def provision(
             )
         target.hypervisor_hostname = landed
     if volumes:
+        assert storage is not None
         ready = _wait_all(
             volumes,
-            conn.block_storage.get_volume,
+            storage.get_volume,
             "available",
             "data volume",
             sleep,
@@ -299,18 +351,23 @@ def provision(
                     f"the {vm_name} volume was created as {volume.volume_type}, "
                     f"not {volume_type}"
                 )
+
+        def attach(vm_name: str) -> None:
             _create(
                 state,
                 "attachment",
-                lambda _: conn.compute.create_volume_attachment(
-                    servers[vm_name],  # noqa: B023
-                    volume_id=volumes[vm_name],  # noqa: B023
+                lambda _: compute.create_volume_attachment(
+                    servers[vm_name],
+                    volume_id=volumes[vm_name],
                 ),
                 vm_name,
             )
+
+        for _ in _parallel_create(ready, attach, sleep):
+            pass
         attached = _wait_all(
             volumes,
-            conn.block_storage.get_volume,
+            storage.get_volume,
             "in-use",
             "volume attachment",
             sleep,
@@ -324,7 +381,7 @@ def provision(
     for target in targets:
         if not target.port_id:
             continue
-        observed = conn.network.get_port(target.port_id)
+        observed = network.get_port(target.port_id)
         target.binding_host = observed.binding_host_id
         target.security_groups = list(observed.security_group_ids)
         bound = observed.binding_host_id or ""
@@ -388,7 +445,6 @@ DELETE: dict[str, Callable[[Connection, str], None]] = {
     "volume": lambda conn, id: conn.block_storage.delete_volume(
         id, ignore_missing=True
     ),
-    "server": lambda conn, id: conn.compute.delete_server(id, ignore_missing=True),
 }
 
 FIND: dict[str, Callable[[Connection, str], Any]] = {
@@ -401,58 +457,91 @@ FIND: dict[str, Callable[[Connection, str], Any]] = {
 }
 
 
-def cleanup(conn: Connection, state: RunState) -> None:
-    """Delete outstanding run-owned cloud resources; failures stay in the journal.
+def _cleanup_entry(
+    conn: Connection, entry: ResourceEntry, compute_lock: LockType
+) -> tuple[run_state.Action, str | None]:
+    try:
+        if entry.kind == "server":
+            # OpenStack initializes the compute proxy lazily on recovery.
+            with compute_lock:
+                compute = conn.compute
+            found = entry.id or getattr(compute.find_server(entry.name), "id", None)
+            if found:
+                compute.delete_server(found, ignore_missing=True)
+                compute.wait_for_delete(compute.get_server(found), wait=BUILD_TIMEOUT_S)
+        elif entry.kind == "attachment":
+            prefix = entry.name.removesuffix("attachment")
+            server = FIND["server"](conn, f"{prefix}server")
+            volume = FIND["volume"](conn, f"{prefix}volume")
+            if server and volume:
+                conn.compute.delete_volume_attachment(
+                    server.id, volume.id, ignore_missing=True
+                )
+            if volume:
+                conn.block_storage.wait_for_status(
+                    volume, "available", wait=BUILD_TIMEOUT_S
+                )
+        else:
+            # An intent without an ID may still have created the resource;
+            # the full run ID in its name makes the lookup run-owned.
+            found = entry.id or getattr(FIND[entry.kind](conn, entry.name), "id", None)
+            if found:
+                if entry.kind == "volume":
+                    volume = conn.block_storage.get_volume(found)
+                    # Cinder deletes an unattached error volume without force.
+                    if volume.attachments or not volume.status.startswith("error"):
+                        volume = conn.block_storage.wait_for_status(
+                            volume, "available", wait=BUILD_TIMEOUT_S
+                        )
+                DELETE[entry.kind](conn, found)
+                if entry.kind == "volume":
+                    conn.block_storage.wait_for_delete(volume, wait=BUILD_TIMEOUT_S)
+    except exceptions.NotFoundException:
+        pass
+    except Exception as error:  # noqa: BLE001 - keep cleaning the rest
+        detail = " ".join(str(error).split())[:300]
+        login = isinstance(error, Unauthorized) or (
+            isinstance(error, exceptions.HttpException) and error.status_code == 401
+        )
+        return ("requires-login" if login else "failed"), detail
+    return "deleted", None
 
-    Deleting a server detaches its volume, so attachments are settled after the
-    servers instead of through a separate detach call.
-    """
+
+def cleanup(conn: Connection, state: RunState) -> None:
+    """Delete outstanding run-owned cloud resources; failures stay in the journal."""
     entries = [
         e for e in reversed(run_state.outstanding(state.id)) if e.where == "openstack"
     ]
-    order = {"server": 0, "attachment": 1}
-    for entry in sorted(entries, key=lambda e: order.get(e.kind, 2)):
-        try:
-            if entry.kind == "attachment":
-                prefix = entry.name.removesuffix("attachment")
-                server = FIND["server"](conn, f"{prefix}server")
-                volume = FIND["volume"](conn, f"{prefix}volume")
-                if server and volume:
-                    conn.compute.delete_volume_attachment(
-                        server.id, volume.id, ignore_missing=True
-                    )
-                if volume:
-                    conn.block_storage.wait_for_status(
-                        volume, "available", wait=BUILD_TIMEOUT_S
-                    )
-            else:
-                # An intent without an ID may still have created the resource;
-                # the full run ID in its name makes the lookup run-owned.
-                found = entry.id or getattr(
-                    FIND[entry.kind](conn, entry.name), "id", None
-                )
-                if found:
-                    if entry.kind == "volume":
-                        volume = conn.block_storage.get_volume(found)
-                        # Cinder deletes an unattached error volume without force.
-                        if volume.attachments or not volume.status.startswith("error"):
-                            volume = conn.block_storage.wait_for_status(
-                                volume, "available", wait=BUILD_TIMEOUT_S
-                            )
-                    DELETE[entry.kind](conn, found)
-                    if entry.kind == "server":
-                        conn.compute.wait_for_delete(
-                            conn.compute.get_server(found), wait=BUILD_TIMEOUT_S
-                        )
-                    elif entry.kind == "volume":
-                        conn.block_storage.wait_for_delete(volume, wait=BUILD_TIMEOUT_S)
-            run_state.transition(state.id, entry, "deleted")
-        except exceptions.NotFoundException:
-            run_state.transition(state.id, entry, "deleted")
-        except Exception as error:  # noqa: BLE001 - keep cleaning the rest
-            detail = " ".join(str(error).split())[:300]
-            login = isinstance(error, exceptions.HttpException) and (
-                error.status_code == 401
-            )
-            action: run_state.Action = "requires-login" if login else "failed"
-            run_state.transition(state.id, entry, action, detail)
+    servers = [entry for entry in entries if entry.kind == "server"]
+    blocked_servers: set[str] = set()
+    compute_lock = Lock()
+    if servers:
+        with ThreadPoolExecutor(max_workers=CLOUD_RESOURCE_WORKERS) as pool:
+            pending = {
+                pool.submit(_cleanup_entry, conn, entry, compute_lock): entry
+                for entry in servers
+            }
+            for future in as_completed(pending):
+                entry = pending[future]
+                action, detail = future.result()
+                run_state.transition(state.id, entry, action, detail)
+                if action != "deleted":
+                    blocked_servers.add(entry.name)
+
+    # Nova detaches volumes on deletion; settle attachments before other resources.
+    order = {"attachment": 0, "security-group": 2}
+    ports_remaining = False
+    for entry in sorted(entries, key=lambda e: order.get(e.kind, 1)):
+        if entry.kind == "server":
+            continue
+        is_port = entry.kind in ("port", "mgmt-port")
+        if entry.kind in ("attachment", "volume", "port", "mgmt-port"):
+            prefix = entry.name.removesuffix(entry.kind)
+            if f"{prefix}server" in blocked_servers:
+                ports_remaining |= is_port
+                continue
+        if entry.kind == "security-group" and ports_remaining:
+            continue
+        action, detail = _cleanup_entry(conn, entry, compute_lock)
+        run_state.transition(state.id, entry, action, detail)
+        ports_remaining |= is_port and action != "deleted"
