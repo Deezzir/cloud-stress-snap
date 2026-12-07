@@ -167,7 +167,7 @@ class Run:
     def command(
         self,
         target: Target | HostTarget,
-        command: str,
+        command: remote.Command,
         timeout: int = 120,
     ) -> str:
         """Execute against the explicitly identified VM or physical host."""
@@ -272,9 +272,11 @@ class Run:
             BOOT_TIMEOUT_S,
             f"SSH to {target.name} via {guest.namespace}",
         )
-        status = guest.run("cloud-init status --wait >/dev/null; echo $?", timeout=900)
+        status = guest.run(
+            remote.transport_command("guest", "cloud_init_wait"), timeout=900
+        )
         if status.strip() not in ("0", "2"):
-            detail = guest.run("cloud-init status --long 2>&1; true")
+            detail = guest.run(remote.transport_command("guest", "cloud_init_detail"))
             run_state.event(
                 self.state.id, "cloud-init", vm=target.name, status=detail.strip()
             )
@@ -284,7 +286,7 @@ class Run:
                 + (f": {'; '.join(errors)}" if errors else f" ({status.strip()})")
             )
         before = time.time()
-        remote_now = float(guest.run("date +%s.%N"))
+        remote_now = float(guest.run(("date", "+%s.%N")))
         after = time.time()
         run_state.event(
             self.state.id,
@@ -295,14 +297,13 @@ class Run:
         )
         if target.mac:
             link = guest.run(
-                "for d in /sys/class/net/*; do "
-                f'[ "$(cat $d/address)" = {target.mac} ] && basename $d; done; true'
+                remote.transport_command("guest", "interface_name", target.mac)
             ).strip()
             if not link:
                 raise PreparationError(f"{target.name} has no interface {target.mac}")
             self.links[target.name] = link
             mtu = int(
-                guest.run(f"ip link set {link} up && cat /sys/class/net/{link}/mtu")
+                guest.run(remote.transport_command("guest", "interface_mtu", link))
             )
             trex_config = self.state.config.workloads.trex
             assert trex_config
@@ -313,10 +314,10 @@ class Run:
                     f"{mtu}-byte MTU of {link} in {target.name}"
                 )
         if target.role in ("receiver", "peer"):
-            self.tool(target.name, "nftables", guest.run("nft --version").strip())
+            self.tool(target.name, "nftables", guest.run(("nft", "--version")).strip())
         fio_config = self.state.config.workloads.fio
         if fio_config:
-            version = guest.run("fio --version").strip()
+            version = guest.run(("fio", "--version")).strip()
             if not version.startswith("fio-"):
                 raise PreparationError(f"fio is not available in {target.name}")
             self.tool(target.name, "fio", version)
@@ -337,7 +338,7 @@ class Run:
 
     def prepare_host_snap(self, target: HostTarget) -> None:
         """Reuse an existing installation; journal only our own install attempt."""
-        inspect = f"snap debug api /v2/snaps/{TREX_SNAP}"
+        inspect = ("snap", "debug", "api", f"/v2/snaps/{TREX_SNAP}")
         if remote.trex_install_date(self.command(target, inspect)) is not None:
             return
         args = (self.state.id, "snap", TREX_SNAP)
@@ -345,7 +346,13 @@ class Run:
         before = run_state.now()
         output = self.command(
             target,
-            f"LC_ALL=C snap install {TREX_SNAP} --channel={TREX_CHANNEL} 2>&1",
+            remote.script_command(
+                "campaign.workloads",
+                "files/trex.sh",
+                "install_host",
+                TREX_SNAP,
+                TREX_CHANNEL,
+            ),
             timeout=900,
         )
         if f'snap "{TREX_SNAP}" is already installed' in output:
@@ -364,7 +371,14 @@ class Run:
             *args, "created", id=installed.isoformat(), where=target.machine
         )
         self.command(
-            target, " && ".join(f"snap connect {TREX_SNAP}:{p}" for p in TREX_PLUGS)
+            target,
+            remote.script_command(
+                "campaign.workloads",
+                "files/trex.sh",
+                "connect_plugs",
+                TREX_SNAP,
+                *TREX_PLUGS,
+            ),
         )
 
     def start_trex(self, target: Target | HostTarget) -> None:
@@ -397,7 +411,7 @@ class Run:
             target.rpc_port = rpc_port = details["rpc_port"]
             sockets, version = details["sockets"], details["version"]
             table = trex.rpc_table(self.state.id)
-            tables = self.command(target, "nft list tables").splitlines()
+            tables = self.command(target, ("nft", "list", "tables")).splitlines()
             if f"table inet {table}" in tables:
                 raise PreparationError(f"{target.name}: run RPC table already exists")
             run_state.record(
@@ -429,8 +443,9 @@ class Run:
         )
         self.command(
             target,
-            f"mkdir -p {root} && "
-            f"printf %s {shlex.quote(trex.flood_script())} > {root}/flood.py",
+            remote.transport_command(
+                "files", "write_file", f"{root}/flood.py", trex.flood_script()
+            ),
         )
         for index in range(trex_config.processes):
             directory = f"{root}/process-{index}"
@@ -457,8 +472,9 @@ class Run:
             )
             self.command(
                 target,
-                f"mkdir -p {directory} && printf %s {shlex.quote(text)} "
-                f"> {directory}/trex_cfg.yaml",
+                remote.transport_command(
+                    "files", "write_file", f"{directory}/trex_cfg.yaml", text
+                ),
             )
             self.start_workload(
                 target,
@@ -475,7 +491,7 @@ class Run:
             def ready(index: int = index, directory: str = directory) -> bool:
                 if isinstance(target, HostTarget):
                     listening = self.command(
-                        target, f"ss -Hltnp 'sport = :{rpc_port + 2 * index}'"
+                        target, ("ss", "-Hltnp", f"sport = :{rpc_port + 2 * index}")
                     ).strip()
                     if listening:
                         pids = set(re.findall(r"pid=(\d+)", listening))
@@ -485,7 +501,7 @@ class Run:
                             )
                         for pid in pids:
                             argv = self.command(
-                                target, f"cat /proc/{pid}/cmdline"
+                                target, ("cat", f"/proc/{pid}/cmdline")
                             ).split("\0")
                             if f"{directory}/trex_cfg.yaml" not in argv:
                                 raise PreparationError(
@@ -499,11 +515,14 @@ class Run:
                 name = "trex" if index == 0 else f"trex-{index}"
                 rc_dir = root if isinstance(target, HostTarget) else self.guest_dir
                 code = self.command(
-                    target, f"cat {rc_dir}/{name}.rc 2>/dev/null || true"
+                    target,
+                    remote.transport_command(
+                        "files", "optional_file", f"{rc_dir}/{name}.rc"
+                    ),
                 ).strip()
                 if code:
                     log = self.command(
-                        target, f"tail -c 2000 {directory}/trex.log"
+                        target, ("tail", "-c", "2000", f"{directory}/trex.log")
                     ).strip()
                     raise PreparationError(
                         f"{target.name}: TRex exited {code}: {log[-300:]}"
@@ -580,7 +599,15 @@ class Run:
     def counters(self, target: Target) -> dict[str, int]:
         """A receiver's current packet count from each sender."""
         out = self.guests[target.name].run(
-            f"nft -j list counters table inet {trex.counter_table(self.state.id)}"
+            (
+                "nft",
+                "-j",
+                "list",
+                "counters",
+                "table",
+                "inet",
+                trex.counter_table(self.state.id),
+            )
         )
         items = json.loads(out).get("nftables", [])
         return {
@@ -637,7 +664,9 @@ class Run:
 
         def verify(target: Target) -> None:
             self.check_exit(target, "prefill")
-            text = self.command(target, f"cat {self.guest_dir}/prefill/prefill.json")
+            text = self.command(
+                target, ("cat", f"{self.guest_dir}/prefill/prefill.json")
+            )
             if not fio.prefill_complete(text, size):
                 raise PreparationError(f"the {target.name} prefill did not complete")
 
@@ -745,7 +774,7 @@ class Run:
             target, name = unit
             unit_name = f"cloud-stress-{self.short}-{name}"
             out = self.command(
-                target, f"systemctl is-active {unit_name}.service || true"
+                target, remote.transport_command("units", "unit_status", unit_name)
             )
             if out.strip() in ("active", "activating", "deactivating"):
                 found.add((target.name, name))
@@ -773,8 +802,12 @@ class Run:
     def check_counters(self, target: Target) -> None:
         """Fail the run when a receiver's latest sample lacks fresh counters."""
         out = self.guests[target.name].run(
-            f"systemctl is-active --quiet cloud-stress-{self.short}-sampler.service && "
-            f"date +%s.%N && tail -n 1 {self.guest_dir}/sampler/samples.jsonl"
+            remote.transport_command(
+                "guest",
+                "latest_sample",
+                f"cloud-stress-{self.short}-sampler",
+                f"{self.guest_dir}/sampler/samples.jsonl",
+            ),
         )
         now, _, line = out.strip().partition("\n")
         try:
@@ -799,11 +832,7 @@ class Run:
         outcome = remote.sh(
             self.juju,
             where,
-            f"mkdir -p {path.rsplit('/', 1)[0]} && "
-            f"if mkdir -m 0700 {path} 2>/dev/null; then echo {run_id} > {path}/.owner; "
-            f"elif ! test -d {path}; then exit 1; "
-            f'elif test "$(cat {path}/.owner 2>/dev/null)" != {run_id}; '
-            "then echo occupied; fi",
+            remote.transport_command("files", "own_dir", path, run_id),
         )
         if outcome.strip() == "occupied":
             run_state.record(run_id, "dir", path, "rejected", where=where)
@@ -835,7 +864,7 @@ class Run:
         else:
             kind, root = "guest-unit", self.guest_dir
             out = f"{root}/{name}"
-            command = f"mkdir -p {shlex.quote(out)} && {command}"
+            command = remote.transport_command("units", "in_output_dir", out, command)
             if evidence == "":
                 evidence = out
         unit = f"cloud-stress-{self.short}-{name}"
@@ -866,7 +895,7 @@ class Run:
             if isinstance(target, HostTarget)
             else self.guest_dir
         )
-        code = self.command(target, f"cat {root}/{name}.rc").strip()
+        code = self.command(target, ("cat", f"{root}/{name}.rc")).strip()
         if code != "0":
             raise RuntimeError(f"{name} in {target.name} exited with {code}")
 
@@ -900,14 +929,23 @@ class Run:
                         self.juju, where, f"{self.host_dir}/sampler.py", collect.SAMPLER
                     )
                     before = time.time()
-                    remote_now = float(remote.sh(self.juju, where, "date +%s.%N"))
+                    remote_now = float(remote.sh(self.juju, where, ("date", "+%s.%N")))
                     after = time.time()
                     self.start_host_unit(
                         where,
                         f"cloud-stress-{self.short}-{name}",
                         lifetime,
-                        f"exec python3 {self.host_dir}/sampler.py {mode} {output} "
-                        f"{SAMPLE_INTERVAL_S[mode]} {shlex.quote(args)}",
+                        shlex.join(
+                            (
+                                "exec",
+                                "python3",
+                                f"{self.host_dir}/sampler.py",
+                                mode,
+                                output,
+                                str(SAMPLE_INTERVAL_S[mode]),
+                                args,
+                            )
+                        ),
                         output,
                     )
                     run_state.event(
@@ -942,8 +980,7 @@ class Run:
             guest = self.guests[target.name]
             path = f"{self.guest_dir}/sampler.py"
             guest.run(
-                f"mkdir -p {self.guest_dir} && printf %s "
-                f"{shlex.quote(collect.SAMPLER)} > {path}"
+                remote.transport_command("files", "write_file", path, collect.SAMPLER)
             )
             args = collect.start_args(
                 self.links.get(target.name),
@@ -953,8 +990,17 @@ class Run:
                 target,
                 "sampler",
                 lifetime,
-                f"exec python3 {path} guest {self.guest_dir}/sampler/samples.jsonl "
-                f"{SAMPLE_INTERVAL_S['guest']} {shlex.quote(args)}",
+                shlex.join(
+                    (
+                        "exec",
+                        "python3",
+                        path,
+                        "guest",
+                        f"{self.guest_dir}/sampler/samples.jsonl",
+                        str(SAMPLE_INTERVAL_S["guest"]),
+                        args,
+                    )
+                ),
             )
 
         self.each(self.targets(), guest_sampler)

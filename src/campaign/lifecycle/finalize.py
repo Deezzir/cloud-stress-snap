@@ -9,7 +9,6 @@ retrieving evidence, until `run stop --clean` clears state.retain.
 
 import base64
 import io
-import shlex
 import shutil
 import tarfile
 from collections.abc import Callable
@@ -130,8 +129,7 @@ def finalize(
                 raise RuntimeError(f"{entry.where}: workloads still hold evidence")
             elif entry.id:
                 where = entry.where or ""
-                archive = f"tar -C {shlex.quote(entry.id)} -czf - ."
-                cmd = f"set -o pipefail; {archive} | base64 -w0"
+                cmd = remote.transport_command("files", "archive_dir", entry.id)
                 data = (
                     remote.sh(juju, senders[where].machine, cmd, wait=300)
                     if entry.kind == "host-workload"

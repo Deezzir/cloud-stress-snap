@@ -1,13 +1,13 @@
 """TRex sender configuration, preflight and scheduled traffic."""
 
 import json
-import shlex
 from importlib import resources
 
 import yaml
 
 from campaign.model.profiles import TrexConfig
 from campaign.model.target import HostTarget
+from campaign.transport import remote
 from constants import TREX_CHANNEL, TREX_PLUGS, TREX_RPC_PORT, TREX_SNAP
 from probe.models import RunPlan
 
@@ -16,11 +16,13 @@ FILES = resources.files("campaign.workloads") / "files"
 
 def install_command() -> str:
     """Install the snap, hold refreshes for the run and connect its plugs."""
-    connect = "; ".join(f"snap connect {TREX_SNAP}:{plug}" for plug in TREX_PLUGS)
-    return (
-        f"set -e; snap install {TREX_SNAP} --channel={TREX_CHANNEL}; "
-        f"snap refresh --hold {TREX_SNAP}; {connect}; "
-        f"snap list {TREX_SNAP} | awk 'NR==2 {{print $2 \" rev \" $3}}'"
+    return remote.script_command(
+        "campaign.workloads",
+        "files/trex.sh",
+        "install_guest",
+        TREX_SNAP,
+        TREX_CHANNEL,
+        *TREX_PLUGS,
     )
 
 
@@ -105,8 +107,9 @@ def host_preflight_command(
         "rpc_ports": rpc_ports,
         "processes": processes,
     }
-    script = (FILES / "host_preflight.py").read_text()
-    return f"python3 -c {shlex.quote(script)} {shlex.quote(json.dumps(args))}"
+    return remote.script_command(
+        "campaign.workloads", "files/host_preflight.py", json.dumps(args)
+    )
 
 
 def rpc_table(run_id: str) -> str:
@@ -123,22 +126,34 @@ def rpc_guard_command(table: str, rpc_port: int, processes: int) -> str:
         f'  iifname != "lo" tcp dport {{ {ports} }} drop\n'
         " }\n}\n"
     )
-    return f"printf %s {shlex.quote(rules)} | nft -f -"
+    return remote.script_command(
+        "campaign.workloads", "files/trex.sh", "load_rules", rules
+    )
 
 
 def server_command(directory: str, backend: str = "af_packet") -> str:
     """Command for the TRex server with one traffic core."""
     app = "native" if backend == "dpdk" else "t-rex-64"
-    return (
-        f"exec /snap/bin/{TREX_SNAP}.{app} -i -c 1 --no-scapy-server "
-        f"--no-ofed-check --cfg {shlex.quote(directory + '/trex_cfg.yaml')} "
-        f">> {shlex.quote(directory + '/trex.log')} 2>&1"
+    return remote.transport_command(
+        "units",
+        "append_log",
+        f"{directory}/trex.log",
+        f"/snap/bin/{TREX_SNAP}.{app}",
+        "-i",
+        "-c",
+        "1",
+        "--no-scapy-server",
+        "--no-ofed-check",
+        "--cfg",
+        f"{directory}/trex_cfg.yaml",
     )
 
 
-def server_ready_command(index: int = 0, rpc_port: int = TREX_RPC_PORT) -> str:
+def server_ready_command(
+    index: int = 0, rpc_port: int = TREX_RPC_PORT
+) -> tuple[str, ...]:
     """Prints a line once the TRex server accepts RPC connections."""
-    return f"ss -Hltn 'sport = :{rpc_port + 2 * index}'"
+    return ("ss", "-Hltn", f"sport = :{rpc_port + 2 * index}")
 
 
 def flood_command(
@@ -172,10 +187,13 @@ def flood_command(
         "rpc_port": rpc_port,
         "vlan": vlan,
     }
-    return (
-        f"/snap/bin/{TREX_SNAP}.python {shlex.quote(directory + '/flood.py')} "
-        f"{shlex.quote(json.dumps(args))} "
-        f">> {shlex.quote(directory + '/trex.log')} 2>&1"
+    return remote.transport_command(
+        "units",
+        "append_log",
+        f"{directory}/trex.log",
+        f"/snap/bin/{TREX_SNAP}.python",
+        f"{directory}/flood.py",
+        json.dumps(args),
     )
 
 
@@ -212,4 +230,6 @@ def counters_command(
         for name, source in senders.items()
     ]
     lines += ["  }", "}", ""]
-    return f"printf %s {shlex.quote(chr(10).join(lines))} | nft -f -"
+    return remote.script_command(
+        "campaign.workloads", "files/trex.sh", "load_rules", "\n".join(lines)
+    )

@@ -1,10 +1,10 @@
 """fio on each VM's run-owned Cinder volume: device check, prefill, jobs and logs."""
 
 import json
-import shlex
 from importlib import resources
 
 from campaign.model.profiles import FioConfig, FioProfile
+from campaign.transport import remote
 from campaign.transport.guest import Guest
 from constants import (
     FIO_DEADLINE_EXIT_CODES,
@@ -23,34 +23,29 @@ RUNNER = (resources.files("campaign.workloads") / "files" / "fio_run.py").read_t
 
 def find_device(guest: Guest, volume_id: str, fio: FioConfig) -> tuple[str | None, str]:
     """Resolve the run's volume in the guest, or say why it is not safe to use."""
-    link = f"/dev/disk/by-id/virtio-{volume_id[:20]}"
-    lines = guest.run(
-        f"set -eo pipefail; test -e {link} || exit 0; dev=$(readlink -e {link}); "
-        'echo "$dev"; blockdev --getsize64 "$dev"; blockdev --getss "$dev"; '
-        'lsblk -nr -o NAME "$dev" | wc -l; '
-        # The root filesystem's device and every device below it.
-        'lsblk -nrso PATH "/dev/block/$(findmnt -nro MAJ:MIN /)"; '
-        # Mounts on the device or its children, holders and active swap.
-        'echo @use; lsblk -nro MOUNTPOINTS "$dev"; '
-        'ls "/sys/class/block/${dev##*/}/holders"; '
-        "awk -v d=\"$dev\" '$1 == d' /proc/swaps"
-    ).splitlines()
-    if not lines:
-        return None, f"the volume is not visible in the guest at {link}"
-    device, size, sector, nodes = lines[0], int(lines[1]), int(lines[2]), int(lines[3])
-    split = lines.index("@use")
-    root = [path for path in lines[4:split] if path.strip()]
+    if not volume_id:
+        return None, "the attached volume has no Cinder ID"
+    command = remote.script_command(__package__, "files/fio_device.py", volume_id)
+    probe = json.loads(guest.run(command))
+    if probe["status"] == "missing":
+        return None, f"no guest disk for volume {volume_id} by virtio link or serial"
+    if probe["status"] == "ambiguous":
+        return None, f"multiple guest disks report volume serial {volume_id}"
+    device: str = probe["device"]
+    root = probe["root_devices"]
     size_gib = fio.volume_size_gib
     if not root:
         return None, "cannot identify the guest's root disk"
     if device in root:
         return None, f"{device} holds the guest's root filesystem"
-    if any(line.strip() for line in lines[split + 1 :]):
+    if probe["mountpoints"] or probe["holders"] or probe["active_swap"]:
         return None, f"{device} is mounted or in use"
-    if size != size_gib * GIB:
-        return None, f"{device} is {size} bytes, not {size_gib} GiB"
-    if nodes != 1:
+    size_bytes = probe["size_bytes"]
+    if size_bytes != size_gib * GIB:
+        return None, f"{device} is {size_bytes} bytes, not {size_gib} GiB"
+    if probe["device_count"] != 1:
         return None, f"{device} has partitions"
+    sector = probe["sector_bytes"]
     for profile in fio.profiles:
         if profile.block_bytes % sector:
             return None, (
@@ -83,11 +78,7 @@ def prefill_job(device: str, size_gib: int) -> str:
 
 def prefill_command(job: str, out_dir: str) -> str:
     """Write the prefill job and run it with a JSON result."""
-    return (
-        f"mkdir -p {out_dir} && printf %s {shlex.quote(job)} > {out_dir}/prefill.fio"
-        f" && fio {out_dir}/prefill.fio --output-format=json "
-        f"--output={out_dir}/prefill.json"
-    )
+    return remote.script_command(__package__, "files/fio.sh", "prefill", out_dir, job)
 
 
 def prefill_complete(text: str, size_gib: int) -> bool:
@@ -143,9 +134,8 @@ def run_command(jobs: list[dict[str, object]], out_dir: str) -> str:
         "grace_s": FIO_STOP_GRACE_S,
         "deadline_exit_codes": FIO_DEADLINE_EXIT_CODES,
     }
-    return (
-        f"mkdir -p {out_dir} && printf %s {shlex.quote(RUNNER)} > {out_dir}/run.py"
-        f" && python3 {out_dir}/run.py {shlex.quote(json.dumps(args))}"
+    return remote.script_command(
+        __package__, "files/fio.sh", "run", out_dir, RUNNER, json.dumps(args)
     )
 
 

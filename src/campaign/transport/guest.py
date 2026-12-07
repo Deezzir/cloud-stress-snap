@@ -15,7 +15,6 @@ import jubilant
 from campaign.model.state import RunState
 from campaign.model.target import Target
 from campaign.transport import remote
-from campaign.transport.remote import STOP
 from constants import SSH_TIMEOUT_S
 
 
@@ -31,13 +30,11 @@ def guest_keygen(juju: jubilant.Juju, machine: str, host_dir: str) -> str:
 
     Guests on one host share this key; the private key never leaves the host.
     """
-    key = shlex.quote(f"{host_dir}/guest/id_ed25519")
+    key = f"{host_dir}/guest/id_ed25519"
     public = remote.sh(
         juju,
         machine,
-        f"install -d -m 0700 {shlex.quote(host_dir)}/guest && "
-        f"ssh-keygen -q -t ed25519 -C cloud-stress -N '' -f {key} >/dev/null && "
-        f"cat {key}.pub",
+        remote.transport_command("guest", "guest_keygen", key),
     ).strip()
     if not public.startswith("ssh-ed25519 ") or "\n" in public:
         raise RuntimeError(f"machine {machine} returned no guest public key")
@@ -74,7 +71,7 @@ class Guest:
             f"{self.address} {host_public_key}\n",
         )
 
-    def run(self, command: str, timeout: int = SSH_TIMEOUT_S) -> str:
+    def run(self, command: remote.Command, timeout: int = SSH_TIMEOUT_S) -> str:
         """Run a command with sudo on the guest and return stdout."""
         options = (
             "BatchMode=yes",
@@ -83,19 +80,22 @@ class Guest:
             f"UserKnownHostsFile={self.known_hosts}",
             "ConnectTimeout=10",
         )
-        ssh = shlex.join(
-            [
-                "ip",
-                "netns",
-                "exec",
-                self.namespace,
-                "ssh",
-                "-i",
-                self.key,
-                *(arg for option in options for arg in ("-o", option)),
-                f"ubuntu@{self.address}",
-                f"sudo bash -c {shlex.quote(command)}",
-            ]
+        guest_command = (
+            shlex.join(command)
+            if isinstance(command, tuple)
+            else shlex.join(("bash", "-c", command))
+        )
+        ssh = (
+            "ip",
+            "netns",
+            "exec",
+            self.namespace,
+            "ssh",
+            "-i",
+            self.key,
+            *(arg for option in options for arg in ("-o", option)),
+            f"ubuntu@{self.address}",
+            f"sudo {guest_command}",
         )
         try:
             return remote.sh(self.juju, self.machine, ssh, wait=timeout)
@@ -109,14 +109,14 @@ class Guest:
     def reachable(self) -> bool:
         """Whether the guest accepts the run's key."""
         try:
-            self.run("true", timeout=30)
+            self.run(("true",), timeout=30)
             return True
         except RuntimeError:
             return False
 
     def stop_unit(self, unit: str) -> None:
         """Stop a transient unit and confirm it is gone or inactive."""
-        self.run(STOP.format(unit=unit))
+        self.run(remote.transport_command("units", "stop_unit", unit))
 
 
 def guest_for(juju: jubilant.Juju, state: RunState, target: Target) -> Guest:

@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import jubilant
 
+from campaign.transport import remote
 from probe.models import (
     Disk,
     Host,
@@ -19,12 +20,12 @@ from probe.models import (
 )
 
 EXEC_TIMEOUT = 180
-COMMANDS = {
+PROBES = {
     "cpu": "env LC_ALL=C lscpu -J",
     "kernel": "uname -r",
     "memory": "cat /proc/meminfo",
     "network": "ip -j -d link",
-    "nic-speed": "sh -c 'grep -Hs . /sys/class/net/*/speed || true'",
+    "nic-speed": "read NIC speeds from sysfs",
     "storage": "lsblk -J -b -o NAME,TYPE,SIZE,MODEL,TRAN",
     "pci": "lspci -Dn",
 }
@@ -112,10 +113,6 @@ def _apply(probe: HostProbe, source: str, stdout: str) -> None:
 
 
 MARKER = "@@cloud-stress"
-SCRIPT = "\n".join(
-    f"echo '{MARKER} {source}'; {command} 2>/dev/null; echo \"{MARKER} rc $?\""
-    for source, command in COMMANDS.items()
-)
 
 
 def _sections(stdout: str) -> dict[str, tuple[int, str]]:
@@ -127,7 +124,7 @@ def _sections(stdout: str) -> dict[str, tuple[int, str]]:
             stdout,
             re.MULTILINE | re.DOTALL,
         )
-        if source in COMMANDS
+        if source in PROBES
     }
 
 
@@ -162,6 +159,7 @@ def probe_infra(
     if not selected:
         return InfraResult(host_probes=[]), notices
     client = jubilant.Juju(model=model)
+    script = remote.script_command(__package__, "infra.sh")
 
     def probe(host_id: str) -> tuple[HostProbe, list[ProbeNotice]]:
         label, machine = labels[host_id], machines[host_id]
@@ -169,7 +167,7 @@ def probe_infra(
         found: list[ProbeNotice] = []
         log.debug("Juju: exec on machine %s (%s): host probe script", machine, label)
         try:
-            stdout = client.exec(SCRIPT, machine=machine, wait=EXEC_TIMEOUT).stdout
+            stdout = client.exec(script, machine=machine, wait=EXEC_TIMEOUT).stdout
         except (jubilant.CLIError, jubilant.TaskError, TimeoutError) as error:
             detail = " ".join(str(getattr(error, "stderr", "") or error).split())
             log.debug("%s: host probe failed: %s", label, detail[:300])
@@ -185,7 +183,7 @@ def probe_infra(
                 )
             ]
         sections = _sections(stdout)
-        for source, command in COMMANDS.items():
+        for source, command in PROBES.items():
             reason: Literal["unsupported-version", "missing-tool", "unavailable"]
             code, output = sections.get(source, (-1, ""))
             if code == 0:
