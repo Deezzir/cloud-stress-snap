@@ -2,15 +2,19 @@
 
 Everything is computed from the bundle, so a partial bundle still produces a
 result with its gaps listed rather than an error. Missing samples stay missing
-and are never counted as zero. Values are per VM or per fio job; nothing is
-added up across VMs.
+and are never counted as zero. Workload summaries are per participant or fio
+job; fleet totals per TRex phase add participants or jobs only over the same
+instants.
 """
 
 import json
+import operator
+from bisect import bisect_left
 from pathlib import Path
 from statistics import median
 from typing import NamedTuple, cast
 
+from campaign.model.profiles import Window
 from campaign.model.state import RunState, events, now, outstanding, run_dir
 from campaign.model.target import HostTarget, Target
 from campaign.report import plots
@@ -26,6 +30,16 @@ from constants import (
 Row = dict[str, object]
 Samples = list[tuple[float, float]]
 DIRECTIONS = tuple(FIO_DIRECTIONS.values())
+# Seconds left out at each end of a TRex phase; shorter phases lose an eighth.
+PHASE_TRIM_S = 30.0
+# Widest counter sample spacing to interpolate a fleet total's endpoint across.
+COUNTER_BRACKET_S = 3.0
+
+
+def _interior(window: Window) -> tuple[float, float]:
+    """Phase seconds compared between workloads, without its transitions."""
+    trim = min(PHASE_TRIM_S, window.length_s / 8)
+    return window.start_s + trim, window.start_s + window.length_s - trim
 
 
 def _num(value: object) -> float | None:
@@ -106,6 +120,36 @@ def _rate_inside(
     return {"rate": (c1 - c0) / (t1 - t0), "from": t0, "to": t1}
 
 
+def _delta(
+    samples: Samples, a: float, b: float, resets: set[float] | None = None
+) -> float | None:
+    """Counter increase from a to b, interpolated at both ends.
+
+    None unless each end lies between samples at most COUNTER_BRACKET_S apart
+    and the counter neither went backwards nor reset in between.
+    """
+    times = [t for t, _ in samples]
+
+    def at(x: float) -> tuple[int, int, float] | None:
+        j = bisect_left(times, x)
+        if j < len(times) and times[j] == x:
+            return j, j, samples[j][1]
+        if j == 0 or j == len(times) or times[j] - times[j - 1] > COUNTER_BRACKET_S:
+            return None
+        (t0, c0), (t1, c1) = samples[j - 1], samples[j]
+        return j - 1, j, c0 + (c1 - c0) * (x - t0) / (t1 - t0)
+
+    low, high = at(a), at(b)
+    if low is None or high is None:
+        return None
+    span = samples[low[0] : high[1] + 1]
+    if any(c1 < c0 for (_, c0), (_, c1) in zip(span, span[1:], strict=False)):
+        return None
+    if resets and any(span[0][0] < t <= span[-1][0] for t in resets):
+        return None
+    return high[2] - low[2]
+
+
 def _spread(rates: dict[str, Row | None], start: float, key: str = "vms") -> Row:
     """Per-participant rates and their range, each over its own sample span."""
     found = {vm: cast(dict[str, float], r) for vm, r in rates.items() if r}
@@ -148,7 +192,7 @@ def _network(
     sent: dict[str, Samples] = {}
     received: dict[str, Samples] = {}
     rx_resets: dict[str, set[float]] = {}
-    step_starts: dict[int, list[float]] = {}
+    step_starts: dict[int, dict[str, float]] = {}
     for vm in senders:
         rows = _jsonl(bundle, f"raw/{vm.name}/trex/flood.jsonl", gaps)
         if not rows:
@@ -158,7 +202,7 @@ def _network(
         for row in rows:
             step, t = row.get("step"), _num(row.get("t"))
             if row.get("event") == "step" and isinstance(step, int) and t is not None:
-                step_starts.setdefault(step, []).append(t)
+                step_starts.setdefault(step, {})[vm.name] = t
         metrics[f"network-{vm.name}"] = _counter_rows(
             vm.name, sent[vm.name], _samples(stats, "obytes"), "tx", start, gaps
         )
@@ -203,13 +247,37 @@ def _network(
         )
 
     profiles = []
+    payload_bits = trex.udp_payload_bytes * 8
     for window in state.schedule.trex:
         a = start + window.start_s
         b = a + window.length_s
+        lo, hi = (start + t for t in _interior(window))
+        interior: Row = {"from_s": round(lo - start, 3), "to_s": round(hi - start, 3)}
+        for side, counts, resets in (
+            ("tx", {s.name: sent[s.name] for s in senders}, {}),
+            ("rx", {r.name: received[r.name] for r in receivers}, rx_resets),
+        ):
+            deltas = [_delta(c, lo, hi, resets.get(vm)) for vm, c in counts.items()]
+            found = [d for d in deltas if d is not None]
+            pps = (
+                sum(found) / (hi - lo) if found and len(found) == len(deltas) else None
+            )
+            interior[side] = {
+                "reporting": len(found),
+                "of": len(deltas),
+                "pps": round(pps, 1) if pps is not None else None,
+                "payload_gbps": (
+                    round(pps * payload_bits / 1e9, 4) if pps is not None else None
+                ),
+            }
+        pps = trex.profiles[window.profile].pps_per_sender
+        interior["requested_payload_gbps"] = round(
+            pps * len(senders) * payload_bits / 1e9, 4
+        )
         profiles.append(
             {
                 "profile": window.profile,
-                "pps_per_sender": trex.profiles[window.profile].pps_per_sender,
+                "pps_per_sender": pps,
                 "start_s": window.start_s,
                 "end_s": window.start_s + window.length_s,
                 "tx": _spread(
@@ -224,12 +292,13 @@ def _network(
                     },
                     start,
                 ),
+                "interior": interior,
             }
         )
     actual = {
         str(step): {
-            "first": round(min(times) - start, 3),
-            "last": round(max(times) - start, 3),
+            "first": round(min(times.values()) - start, 3),
+            "last": round(max(times.values()) - start, 3),
             "senders": len(times),
         }
         for step, times in sorted(step_starts.items())
@@ -433,21 +502,213 @@ def _ms(value: float | None) -> float | None:
     return round(value, 3) if value is not None else None
 
 
+METRICS = (("bw", "bw_gib_s", 1 / 1024**2), ("iops", "iops", 1.0))
+
+
+def _matched(
+    jobs: list[Row],
+    kind: str,
+    direction: str,
+    origins: list[float],
+    a: float,
+    b: float,
+) -> Row:
+    """Sum of job means from each origin over the instants every log covers.
+
+    Logs are taken relative to each origin. Instants that any log lacks, such
+    as logging stalls, are left out for all logs rather than filled.
+    """
+    logs = [
+        [
+            (i.start - o, i.end - o, float(cast(float, i.value)))
+            for i in cast(list[Interval], job.get(kind, []))
+            if i.direction == direction and i.end - o > a and i.start - o < b
+        ]
+        for o in origins
+        for job in jobs
+    ]
+    reporting = sum(bool(log) for log in logs)
+    if reporting < len(logs):
+        return {"reason": f"{kind} logs from {reporting} of {len(logs)} job windows"}
+    holes = []
+    for log in logs:
+        x = a
+        for begin, end, _ in log:
+            if begin > x:
+                holes.append((x, begin))
+            x = max(x, end)
+        if x < b:
+            holes.append((x, b))
+    keep, x = [], a
+    for u, v in sorted(holes):
+        if u > x:
+            keep.append((x, u))
+        x = max(x, v)
+    if x < b:
+        keep.append((x, b))
+    seconds = sum(v - u for u, v in keep)
+    if seconds <= 0:
+        return {"reason": f"no instant covered by every {kind} log"}
+    means = []
+    for log in logs:
+        total, k = 0.0, 0
+        for begin, end, value in log:
+            while k < len(keep) and keep[k][1] <= begin:
+                k += 1
+            j = k
+            while j < len(keep) and keep[j][0] < end:
+                total += (min(end, keep[j][1]) - max(begin, keep[j][0])) * value
+                j += 1
+        means.append(total / seconds)
+    n = len(jobs)
+    return {
+        "common_s": round(seconds, 3),
+        "sums": [sum(means[k * n : (k + 1) * n]) for k in range(len(origins))],
+    }
+
+
+def _pooled(jobs: list[Row], direction: str, a: float, b: float) -> Row:
+    """Fleet latency percentiles of histogram rows wholly inside [a, b].
+
+    A row holds the I/Os completed since the job's previous row. Percentiles
+    are withheld unless every job has a row inside.
+    """
+    total: list[int] = []
+    reporting = 0
+    for job in jobs:
+        previous, found = None, False
+        for i in cast(list[Interval], job.get("clat_hist", [])):
+            if i.direction != direction:
+                continue
+            begin = i.start if previous is None else previous
+            previous = i.end
+            if begin >= a and i.end <= b:
+                bins = cast(list[int], i.value)
+                total = list(map(operator.add, total, bins)) if total else list(bins)
+                found = True
+        reporting += found
+    if reporting < len(jobs):
+        return {
+            "p99_ms": None,
+            "p999_ms": None,
+            "hist_reason": f"histograms from {reporting} of {len(jobs)} jobs",
+        }
+    return {
+        "ios": sum(total),
+        "p99_ms": _ms(fio.percentile(total, 0.99)),
+        "p999_ms": _ms(fio.percentile(total, 0.999)),
+    }
+
+
+def _change(left: float, active: float, right: float) -> Row:
+    """Active against the mean of its two references, and where it lies."""
+    reference = (left + right) / 2
+    position = (
+        "below both"
+        if active < min(left, right)
+        else "above both"
+        if active > max(left, right)
+        else "between"
+    )
+    return {
+        "left": round(left, 4),
+        "active": round(active, 4),
+        "right": round(right, 4),
+        "reference": round(reference, 4),
+        "change_pct": round(100 * (active / reference - 1), 3) if reference else None,
+        "position": position,
+    }
+
+
+def _pulses(state: RunState) -> list[int]:
+    """TRex phases between two equal-length phases of one lower requested rate."""
+    trex = state.config.workloads.trex
+    if not trex:
+        return []
+    w = state.schedule.trex
+    pps = [trex.profiles[x.profile].pps_per_sender for x in w]
+    return [
+        i
+        for i in range(1, len(w) - 1)
+        if pps[i - 1] == pps[i + 1] < pps[i]
+        and w[i - 1].length_s == w[i].length_s == w[i + 1].length_s
+    ]
+
+
+def _pulse_exposure(network: Row, i: int) -> str | None:
+    """Can sender counters and step times confirm the pulse and both lows?"""
+    profiles = cast(list[Row], network["profiles"])
+    steps = cast(dict[str, Row], network["step_starts"])
+    rates = []
+    for k in (i - 1, i, i + 1):
+        interior = cast(Row, profiles[k]["interior"])
+        rate = _num(cast(Row, interior["tx"])["pps"])
+        if rate is None:
+            return f"phase {k + 1}: TX not measured from every sender"
+        step = steps.get(str(k), {})
+        if step.get("senders") != network["senders"]:
+            return (
+                f"phase {k + 1}: step start from {step.get('senders') or 0} of "
+                f"{network['senders']} senders"
+            )
+        if cast(float, step["last"]) > cast(float, interior["from_s"]):
+            return f"phase {k + 1}: TRex step started after the interior began"
+        rates.append(rate)
+    left, active, right = rates
+    if active <= max(left, right):
+        return f"phase {i + 1}: measured TX did not exceed both neighboring phases"
+    return None
+
+
+def _phases(state: RunState, network: Row, storage: dict[int, Row]) -> Row:
+    """Fleet network and storage per TRex phase, and each pulse against its lows."""
+    pulses = _pulses(state)
+    rows = []
+    for i, item in enumerate(cast(list[Row], network["profiles"])):
+        found = storage.get(i, {})
+        row: Row = {
+            "phase": i + 1,
+            "pps_per_sender": item["pps_per_sender"],
+            "start_s": item["start_s"],
+            "end_s": item["end_s"],
+            **cast(Row, item["interior"]),
+            "storage": found.get("storage"),
+        }
+        if row["storage"] is None:
+            row["storage_reason"] = "interior is not inside one fio profile window"
+        if i in pulses:
+            comparison: Row = {"left_phase": i, "right_phase": i + 2}
+            if "comparison" not in found:
+                comparison["reason"] = "phases are not inside one fio profile window"
+            elif reason := _pulse_exposure(network, i):
+                comparison["reason"] = reason
+            elif not found["comparison"]:
+                comparison["reason"] = "no fio logs"
+            else:
+                comparison |= cast(Row, found["comparison"])
+            row["comparison"] = comparison
+        rows.append(row)
+    return {"trim_s": PHASE_TRIM_S, "phases": rows}
+
+
 def _storage(
     state: RunState,
     bundle: Path,
     start: float,
     gaps: list[str],
     metrics: dict[str, list[Row]],
+    phases: dict[int, Row],
 ) -> Row:
     """Fio results per job, their range per profile, and each job's interval logs.
 
     Each job reports over its own runtime, so job results are not added up.
+    Fleet values for each TRex phase inside a fio profile go to phases.
     """
     config = state.config.workloads.fio
     assert config
     numjobs = config.numjobs
     vms = [t.name for t in state.targets]
+    trex = state.schedule.trex if state.config.workloads.trex else []
     profiles = []
     for window in state.schedule.fio:
         index = window.profile
@@ -489,6 +750,66 @@ def _storage(
                     f"fio {run} {d}: results from {len(stats)} of {len(jobs)} jobs"
                 )
         profiles.append(summary)
+        inside = [
+            i
+            for i, w in enumerate(trex)
+            if window.start_s <= _interior(w)[0]
+            and _interior(w)[1] <= window.start_s + window.length_s
+        ]
+        directions = [
+            d
+            for d in DIRECTIONS
+            if any(
+                isinstance(j["result"], dict)
+                and d in j["result"]
+                or any(
+                    i.direction == d
+                    for kind in ("bw", "iops", "clat_hist")
+                    for i in cast(list[Interval], j.get(kind, []))
+                )
+                for j in jobs
+            )
+        ]
+        for i in inside:
+            a, b = (t - trex[i].start_s for t in _interior(trex[i]))
+            origin = start + trex[i].start_s
+            fleet: Row = {}
+            for d in directions:
+                row: Row = {"jobs_expected": len(jobs)}
+                for kind, key, scale in METRICS:
+                    m = _matched(jobs, kind, d, [origin], a, b)
+                    if "reason" in m:
+                        row |= {key: None, f"{key}_reason": m["reason"]}
+                    else:
+                        row[key] = round(cast(list[float], m["sums"])[0] * scale, 4)
+                        row[f"{key}_common_s"] = m["common_s"]
+                fleet[d] = row | _pooled(jobs, d, origin + a, origin + b)
+            phases[i] = {"storage": fleet}
+        for i in _pulses(state):
+            if i - 1 not in inside or i + 1 not in inside:
+                continue
+            a, b = (t - trex[i].start_s for t in _interior(trex[i]))
+            origins = [start + trex[k].start_s for k in (i - 1, i, i + 1)]
+            comparison: Row = {}
+            for d in directions:
+                pulse: Row = {}
+                for kind, key, scale in METRICS:
+                    m = _matched(jobs, kind, d, origins, a, b)
+                    sums = [x * scale for x in cast(list[float], m.get("sums", []))]
+                    pulse[key] = (
+                        m
+                        if "reason" in m
+                        else _change(*sums) | {"common_s": m["common_s"]}
+                    )
+                for key in ("p99_ms", "p999_ms"):
+                    pulse[key] = {
+                        side: cast(Row, cast(Row, phases[k]["storage"])[d]).get(key)
+                        for side, k in zip(
+                            ("left", "active", "right"), (i - 1, i, i + 1), strict=True
+                        )
+                    }
+                comparison[d] = pulse
+            phases[i]["comparison"] = comparison
         for job in jobs:
             rows: list[Row] = []
             for kind, unit in (("iops", "iops"), ("bw", "bw_kib_s")):
@@ -671,7 +992,14 @@ def build(state: RunState) -> tuple[Row, dict[str, list[Row]]]:
                 state, bundle, start_t, evts, receiver_rows, gaps, metrics
             )
         if state.config.workloads.fio:
-            result["storage"] = _storage(state, bundle, start_t, gaps, metrics)
+            phase_storage: dict[int, Row] = {}
+            result["storage"] = _storage(
+                state, bundle, start_t, gaps, metrics, phase_storage
+            )
+            if "network" in result:
+                result["phases"] = _phases(
+                    state, cast(Row, result["network"]), phase_storage
+                )
     result |= {
         "errors": [str(e.get("message")) for e in evts if e.get("event") == "error"],
         "gaps": gaps,

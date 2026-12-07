@@ -187,8 +187,166 @@ def _placement(fleet: Row) -> str:
     if not rows:
         return '<p class="note">No VM placement recorded.</p>'
     return _table("VM placement", ["VM", "Node"], rows, caption=False, wrap=True) + (
-        '<p class="note">Nodes recorded at provisioning from Nova or port binding. '
-        "(planned) means no placement observation was saved; — means unavailable.</p>"
+        '<p class="note">“Planned” means the VM’s actual host was not recorded.</p>'
+    )
+
+
+def _num(value: object, digits: int, sign: bool = False) -> str | None:
+    """A fixed-precision number, or None when missing."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    return f"{value:{'+' if sign else ''},.{digits}f}"
+
+
+def _pair(a: object, b: object, digits: int) -> str:
+    return f"{_num(a, digits) or '—'} / {_num(b, digits) or '—'}"
+
+
+def _pct(value: object) -> str | None:
+    found = _num(value, 2, sign=True)
+    return f"{found}%" if found else None
+
+
+def _of(value: object, span: str | None) -> str | None:
+    found = _num(value, 1)
+    return f"{found} of {span}" if found and span else found
+
+
+def _seconds(phase: Row) -> float | None:
+    a, b = phase.get("from_s"), phase.get("to_s")
+    if isinstance(a, int | float) and isinstance(b, int | float):
+        return b - a
+    return None
+
+
+def _arrow(values: Row, digits: int) -> str:
+    return " → ".join(
+        _num(values.get(k), digits) or "—" for k in ("left", "active", "right")
+    )
+
+
+POSITIONS = {
+    "below both": "below both lows",
+    "above both": "above both lows",
+    "between": "between lows; inconclusive",
+}
+
+
+def _phases(result: Row) -> str:
+    """Fleet storage during each TRex phase, and each pulse against its lows."""
+    found = _dict(result.get("phases"))
+    phases = _list(found.get("phases"))
+    rows: list[list[object]] = []
+    pulses: list[list[object]] = []
+    for p in phases:
+        tx, rx = _dict(p.get("tx")), _dict(p.get("rx"))
+        traffic = _pair(tx.get("payload_gbps"), rx.get("payload_gbps"), 3)
+        span = _num(_seconds(p), 0)
+        storage = _dict(p.get("storage"))
+        for d, v in storage.items() or [("—", {})]:
+            v = _dict(v)
+            rows.append(
+                [
+                    p.get("phase"),
+                    f"{_fmt(p.get('from_s'))}-{_fmt(p.get('to_s'))}s",
+                    p.get("pps_per_sender"),
+                    traffic,
+                    f"{_fmt(tx.get('reporting'))}/{_fmt(tx.get('of'))} · "
+                    f"{_fmt(rx.get('reporting'))}/{_fmt(rx.get('of'))}",
+                    d,
+                    _num(v.get("bw_gib_s"), 2)
+                    or v.get("bw_gib_s_reason")
+                    or p.get("storage_reason"),
+                    _num(v.get("iops"), 0) or v.get("iops_reason"),
+                    v.get("hist_reason") or _pair(v.get("p99_ms"), v.get("p999_ms"), 0),
+                    _of(v.get("bw_gib_s_common_s"), span),
+                ]
+            )
+        comparison = _dict(p.get("comparison"))
+        if not comparison:
+            continue
+        label = (
+            f"{p.get('phase')} (lows {comparison.get('left_phase')}, "
+            f"{comparison.get('right_phase')})"
+        )
+        directions = {d: _dict(v) for d, v in comparison.items() if isinstance(v, dict)}
+        if not directions:
+            pulses.append(
+                [
+                    label,
+                    traffic,
+                    "—",
+                    None,
+                    None,
+                    comparison.get("reason"),
+                    None,
+                    None,
+                    None,
+                ]
+            )
+        for d, v in directions.items():
+            bw, iops = _dict(v.get("bw_gib_s")), _dict(v.get("iops"))
+            pulses.append(
+                [
+                    label,
+                    traffic,
+                    d,
+                    _arrow(bw, 2) if "left" in bw else None,
+                    _pct(bw.get("change_pct")),
+                    POSITIONS.get(str(bw.get("position"))) or bw.get("reason"),
+                    _pct(iops.get("change_pct")),
+                    _of(bw.get("common_s"), span),
+                    _arrow(_dict(v.get("p999_ms")), 0),
+                ]
+            )
+    if not phases:
+        return '<p class="note">No TRex phases recorded.</p>'
+    comparisons = (
+        _table(
+            "Storage during traffic pulses",
+            [
+                "Pulse phase",
+                "UDP payload TX / RX (Gbit/s)",
+                "Direction",
+                "Fleet GiB/s: low → pulse → low",
+                "Change vs mean of lows",
+                "Pulse vs lows",
+                "Fleet IOPS change",
+                "Bandwidth coverage (s)",
+                "Fleet p99.9 ms: low → pulse → low",
+            ],
+            pulses,
+        )
+        if pulses
+        else '<p class="note">No matching low-traffic phases surround a pulse.</p>'
+    )
+    return (
+        '<p class="note">Each pulse is compared with the lower-traffic phases '
+        "immediately before and after it. Bandwidth coverage shows how much time "
+        "all jobs measured in common.</p>"
+        + comparisons
+        + _table(
+            "Fleet storage and traffic per TRex phase",
+            [
+                "Phase",
+                "Measurement window",
+                "Requested pps/sender",
+                "UDP payload TX / RX (Gbit/s)",
+                "Senders · receivers",
+                "Direction",
+                "Fleet GiB/s",
+                "Fleet IOPS",
+                "Fleet p99 / p99.9 (ms)",
+                "Bandwidth coverage (s)",
+            ],
+            rows,
+        )
+        + "<details><summary>How this is calculated</summary>"
+        "<p>Each window excludes the start and end of the phase. TX and RX count "
+        "UDP payload sent and received, excluding headers. Fleet latency percentiles "
+        "combine operations from all jobs.</p><p>The pulse change is relative to the "
+        "mean of the two low phases. Bandwidth and IOPS each use matching times "
+        "in all three windows; missing time is excluded.</p></details>"
     )
 
 
@@ -338,6 +496,8 @@ def render_html(run_id: str) -> str | None:
     )
     outcome = "good" if run.get("code") == 0 else "attention"
     sections = []
+    if "phases" in result:
+        sections.append(("phases", "Storage during TRex phases", _phases(result)))
     workloads = _dict(_dict(result.get("config")).get("workloads"))
     for name, title, summary in (
         ("network", "Network", _network),
@@ -434,7 +594,7 @@ def render_html(run_id: str) -> str | None:
     coverage = (
         f'<a class="badge attention" href="#coverage">{len(gaps)} data gaps</a>'
         if gaps
-        else '<span class="badge">No data gaps</span>'
+        else ""
     )
     script = f"<script>{SCRIPT}</script>" if charts else ""
     library = f"<script>{get_plotlyjs()}</script>" if charts else ""
@@ -451,5 +611,5 @@ def render_html(run_id: str) -> str | None:
         f'<dl class="facts">{fact_html}</dl>'
         f'<nav aria-label="Report sections">{nav}</nav>'
         f"{guidance}</header>{body}<footer>Raw outputs, metric series and graphs: "
-        f"<code>{_e(str(bundle))}</code></footer></main>{script}</body></html>\n"
+        f"<code>runs/{_e(run.get('id'))}/</code></footer></main>{script}</body></html>\n"
     )
