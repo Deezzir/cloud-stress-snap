@@ -54,7 +54,7 @@ def print_readiness(
     rows = [["WORKLOAD", "STATUS"]]
     for item in readiness:
         status = "ready" if item.ready else "blocked: " + ", ".join(item.blockers)
-        rows.append([item.workload, status])
+        rows.append([item.workload, "; ".join([status, *item.warnings])])
     print_table(rows)
     if ready := next((item for item in readiness if item.ready), None):
         click.echo(f"\nResources ({ready.workload}):")

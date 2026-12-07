@@ -352,6 +352,7 @@ class WorkloadReadiness(Record):
     workload: Workload
     ready: bool
     blockers: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class HostPlan(Record):

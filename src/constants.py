@@ -16,6 +16,7 @@ MONITOR_S = 30
 DRAIN_S = 5
 
 # Cloud and guest operations.
+DEFAULT_MGMT_NETWORK = "ubuntu-net"
 BUILD_TIMEOUT_S = 600
 BOOT_TIMEOUT_S = 600
 PARALLEL = 16

@@ -20,6 +20,9 @@ description: |
       sudo snap connect cloud-stress:dot-local-share-juju
       cloud-stress check
 
+  Guest management uses `ubuntu-net`. To use another IPv4 overlay, pass
+  `--network NAME_OR_ID` to both `check` and `run start`.
+
   Copy the example configuration:
 
       cp /snap/cloud-stress/current/share/cloud-stress/config.yaml ~/stress.yaml

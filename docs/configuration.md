@@ -142,7 +142,7 @@ command line:
 | --- | --- |
 | `--provider-network` | VLAN provider network for TRex traffic. |
 | `--ip-version` | `4` or `6` on the provider network. |
-| `--network` | Overlay network for guest access. |
+| `--network` | IPv4 overlay network for guest access, by name or ID. Defaults to `ubuntu-net`. Also available on `check`. |
 | `--image` | Guest image, used for every VM. |
 | `--flavor` | Guest flavor. |
 | `--volume-type` | Ceph-backed Cinder volume type. |

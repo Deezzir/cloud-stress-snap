@@ -197,9 +197,8 @@ def datapath_notices(result: CheckResult) -> list[ProbeNotice]:
         ProbeNotice(
             source=f"datapath.mtu:{space}",
             reason="unavailable",
-            message=f"Space {space} uses different MTUs across machines "
-            f"({', '.join(map(str, sorted(values)))}); large packets will be "
-            "dropped or fragmented.",
+            message=f"Interface MTUs in {space} differ: "
+            f"{', '.join(map(str, sorted(values)))} bytes.",
         )
         for space, values in sorted(mtus.items())
         if len(values) > 1

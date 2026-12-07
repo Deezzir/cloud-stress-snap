@@ -12,7 +12,7 @@ from campaign.model.profiles import (
     normalize_arch,
 )
 from campaign.workloads.trex import ip_packet_bytes
-from constants import TREX_ARCHITECTURES, TREX_MIN_VCPUS
+from constants import DEFAULT_MGMT_NETWORK, TREX_ARCHITECTURES, TREX_MIN_VCPUS
 from probe.discover import short_name
 from probe.models import (
     CheckResult,
@@ -169,7 +169,8 @@ def _pick_flavor(
             f"{pick['flavor']} is restricted or smaller than {vcpus} vCPUs, "
             f"{ram_gib} GiB RAM and 20 GB disk"
             if "flavor" in pick
-            else f"no flavor with {vcpus} vCPUs, {ram_gib} GiB RAM and 20 GB disk"
+            else "no suitable default flavor found "
+            f"(minimum: {vcpus} vCPUs, {ram_gib} GiB RAM, 20 GB disk)"
         )
 
 
@@ -580,26 +581,29 @@ def _pick_networks(
 
     # Guests are managed over an overlay network, through its OVN metadata
     # namespace on each VM's host.
-    mgmt = min(
-        (
-            n
-            for n in result.openstack.networks
-            if n.network_type in ("geneve", "vxlan")
-            and 4 in n.ip_versions
-            and n.name != "lb-mgmt-net"
-            and pick.get("mgmt_network") in (None, n.name, n.id)
-        ),
-        key=lambda n: n.name or n.id,
-        default=None,
-    )
-    if mgmt:
-        plan.mgmt_network, plan.mgmt_network_id = mgmt.name or mgmt.id, mgmt.id
-    else:
+    selector = pick.get("mgmt_network", DEFAULT_MGMT_NETWORK)
+    matches = [n for n in result.openstack.networks if selector in (n.id, n.name)]
+    if not matches:
         missing["mgmt_network"] = (
-            f"{pick['mgmt_network']} is not an overlay network with an IPv4 subnet"
-            if "mgmt_network" in pick
-            else "no overlay network with an IPv4 subnet for guest management"
+            f"management network {selector!r} not found; specify --network NAME_OR_ID"
         )
+    elif len(matches) > 1:
+        missing["mgmt_network"] = (
+            f"multiple networks match {selector!r}; specify --network NETWORK_ID"
+        )
+    else:
+        mgmt = matches[0]
+        if (
+            mgmt.network_type in ("geneve", "vxlan")
+            and 4 in mgmt.ip_versions
+            and mgmt.name != "lb-mgmt-net"
+        ):
+            plan.mgmt_network, plan.mgmt_network_id = mgmt.name or mgmt.id, mgmt.id
+        else:
+            missing["mgmt_network"] = (
+                f"cannot use {selector!r} for guest management; "
+                "specify an IPv4 overlay with --network NAME_OR_ID"
+            )
     return network
 
 
@@ -649,8 +653,10 @@ def workload_readiness(
     result: CheckResult,
     missing: dict[Workload, dict[str, str]],
     force: bool,
+    *,
+    require_flavor: bool = True,
 ) -> list[WorkloadReadiness]:
-    """Check the planned resources and, for fio, Ceph health."""
+    """Check resource and Ceph requirements; only a run requires a default flavor."""
     ceph = result.ceph
     ceph_blockers = []
     checks = {check.split(":")[0] for check in ceph.health_checks}
@@ -670,10 +676,22 @@ def workload_readiness(
         ceph_blockers.append(f"{unclean} PGs not active+clean")
     readiness = []
     for workload, found in missing.items():
-        blockers = [found[need] for need in NEEDS[workload] if need in found]
+        blockers, warnings = [], []
+        for need in NEEDS[workload]:
+            if need not in found:
+                continue
+            if need == "flavor" and not require_flavor:
+                warnings.append(found[need])
+            else:
+                blockers.append(found[need])
         if workload == "fio" and not force:
             blockers += ceph_blockers
         readiness.append(
-            WorkloadReadiness(workload=workload, ready=not blockers, blockers=blockers)
+            WorkloadReadiness(
+                workload=workload,
+                ready=not blockers,
+                blockers=blockers,
+                warnings=warnings,
+            )
         )
     return readiness

@@ -16,6 +16,7 @@ from campaign.model import profiles
 from campaign.model import state as run_state
 from campaign.report.html import render_html
 from campaign.report.text import summary_text
+from constants import DEFAULT_MGMT_NETWORK
 from probe.ceph_probe import probe_ceph
 from probe.discover import (
     datapath_notices,
@@ -150,7 +151,12 @@ def discover(
         missing = {}
         for name in WORKLOADS:
             plans[name], missing[name] = resolve_plan(result, overrides, {name})
-    result.readiness = workload_readiness(result, missing, force)
+    result.readiness = workload_readiness(
+        result,
+        missing,
+        force,
+        require_flavor=config is not None or "flavor" in (overrides or {}),
+    )
     if plans:
         selected = next((r.workload for r in result.readiness if r.ready), WORKLOADS[0])
         result.plan = plans[selected]
@@ -167,19 +173,30 @@ def app() -> None:
     """Run TRex network and fio storage workloads on a Prodstack cloud."""
 
 
+management_network_option = click.option(
+    "--network",
+    "mgmt_network",
+    default=DEFAULT_MGMT_NETWORK,
+    metavar="NAME_OR_ID",
+    help="IPv4 overlay network for guest management.",
+)
+
+
 @app.command()
 @click.option(
     "--juju-model", default="openstack", help="Read membership from this Juju model."
 )
+@management_network_option
 @output_options
 @click.option("--json", "as_json", is_flag=True, help="Print live results as JSON.")
 def check(
     juju_model: str,
+    mgmt_network: str,
     full: bool,
     as_json: bool,
 ) -> None:
     """Check cloud access, infrastructure and workload readiness."""
-    result = discover(juju_model)
+    result = discover(juju_model, {"mgmt_network": mgmt_network})
     print_check_result(result, as_json, full)
     if not result.openstack.hosts:
         click.echo("No compute hosts were discovered", err=True)
@@ -188,6 +205,8 @@ def check(
         probe.status in ("queried", "partial") for probe in result.infra.host_probes
     ):
         click.echo("No host probes succeeded", err=True)
+        raise SystemExit(2)
+    if result.plan.mgmt_network_id is None:
         raise SystemExit(2)
 
 
@@ -311,11 +330,7 @@ def show_result(state: run_state.RunState, full: bool = False) -> None:
     type=click.Choice(["4", "6"]),
     help="IP version on the provider network; default 6 when it has an IPv6 subnet.",
 )
-@click.option(
-    "--network",
-    "mgmt_network",
-    help="IPv4 overlay network for guest management (SSH, DHCP and DNS).",
-)
+@management_network_option
 @click.option("--image", help="Glance image name or ID for the guests.")
 @click.option("--flavor", help="Nova flavor name or ID for the guests.")
 @click.option("--volume-type", help="Cinder volume type name or ID.")
@@ -345,7 +360,7 @@ def start(
             f"Run {pending.id} is not finished; "
             'see "cloud-stress run status" or run "cloud-stress run stop".'
         )
-    overrides = {key: value for key, value in choices.items() if value}
+    overrides = {key: value for key, value in choices.items() if value is not None}
     result = discover(
         juju_model,
         overrides,

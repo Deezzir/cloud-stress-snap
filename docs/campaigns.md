@@ -20,8 +20,12 @@ Check that the cloud is ready for your workloads:
 cloud-stress check
 ```
 
-This is read-only. It checks the available infrastructure, not a particular
-run configuration. The default Juju model is `openstack`; use `--juju-model`
+This checks the cloud without starting a run or validating your YAML.
+If no suitable default flavor is found, `check` reports
+the minimum size for each affected workload. `run start` needs a suitable
+flavor, selected automatically or with `--flavor`.
+
+The default Juju model is `openstack`; use `--juju-model`
 on both `check` and `run start` to select another. See
 [Security and permissions](security-reference.md) for credential requirements.
 
@@ -38,7 +42,9 @@ each volume in full before measurement. Review `placement.vms`,
 `placement.exclude_hosts`, and `workloads.fio.volume_size_gib` before starting.
 Remove `fio` or `trex` if you need only one workload.
 
-Guests need an IPv4 overlay network and access to an Ubuntu package mirror.
+Guests need access to an Ubuntu package mirror. The default management network
+is `ubuntu-net`. If it is missing or unsuitable, pass `--network NAME_OR_ID`
+to both `check` and `run start` to select an IPv4 overlay network.
 TRex also needs a VLAN provider network and Snap Store access wherever its snap
 must be installed. See [Configuration](configuration.md) for placement, traffic
 profiles, and overrides such as `--flavor`.
