@@ -87,7 +87,7 @@ class HostSenderConfig(Strict):
 class TrexConfig(Strict):
     """UDP traffic between guests or from explicit host senders."""
 
-    mode: Literal["fan-in", "fan-out", "many-to-many", "host-to-vm"]
+    mode: Literal["fan-in", "fan-out", "many-to-many", "host-to-vm", "split-vms"]
     focus_host: str | None = None
     focus_percent: int | None = Field(default=50, ge=1, le=99, strict=True)
     host_senders: dict[str, HostSenderConfig] = Field(default_factory=dict)
@@ -104,8 +104,8 @@ class TrexConfig(Strict):
             raise ValueError("udp_src_ports must be [low, high] within 1-65535")
         if self.processes > high - low + 1:
             raise ValueError("udp_src_ports must provide at least one port per process")
-        if self.mode == "many-to-many" and self.focus_host is not None:
-            raise ValueError("focus_host does not apply to many-to-many")
+        if self.mode in ("many-to-many", "split-vms") and self.focus_host is not None:
+            raise ValueError(f"focus_host does not apply to {self.mode}")
         if self.mode == "host-to-vm":
             if self.focus_host is not None or (
                 "focus_percent" in self.model_fields_set
@@ -183,6 +183,16 @@ class FioConfig(Strict):
         return self
 
 
+def fio_participant(
+    role: Literal["sender", "receiver", "peer"] | None, trex: TrexConfig | None
+) -> bool:
+    """Whether a VM of this network role runs fio.
+
+    Every VM runs fio except `split-vms` senders, which carry no fio volume.
+    """
+    return not (trex is not None and trex.mode == "split-vms" and role == "sender")
+
+
 class Placement(Strict):
     """Total VM count or exact per-host counts, with host and architecture filters."""
 
@@ -224,6 +234,8 @@ class Workloads(Strict):
     def _any(self) -> Self:
         if self.trex is None and self.fio is None:
             raise ValueError("enable at least one workload: trex or fio")
+        if self.trex is not None and self.trex.mode == "split-vms" and self.fio is None:
+            raise ValueError("split-vms requires workloads.fio")
         return self
 
     @property

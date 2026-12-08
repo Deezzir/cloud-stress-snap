@@ -49,8 +49,8 @@ The run fails if Nova places a VM on a different host than planned.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `mode` | `fan-in` | Traffic layout; see the table below. |
-| `focus_host` | chosen | Hypervisor the traffic fans in to or out of; rejected with `many-to-many` or `host-to-vm`. |
-| `focus_percent` | `50` | Integer percentage, 1-99, of `placement.vms` on the focus host: receivers in `fan-in`, senders in `fan-out`. Ignored with `placement.hosts` or `many-to-many`; rejected with `host-to-vm`. |
+| `focus_host` | chosen | Hypervisor the traffic fans in to or out of; rejected with `many-to-many`, `split-vms` or `host-to-vm`. |
+| `focus_percent` | `50` | Integer percentage, 1-99, of `placement.vms` on the focus host: receivers in `fan-in`, senders in `fan-out`. Ignored with `placement.hosts`, `many-to-many` or `split-vms`; rejected with `host-to-vm`. |
 | `processes` | `1` | TRex processes per sender, 1–64. |
 | `host_senders` | `{}` | Required for `host-to-vm`: discovered host names mapped to source settings. |
 | `udp_payload_bytes` | `18` | UDP payload size, 2-1400 bytes. |
@@ -64,6 +64,7 @@ The run fails if Nova places a VM on a different host than planned.
 | `fan-out` | VMs on the focus host | VMs on other hypervisors |
 | `many-to-many` | Every VM | Every other VM, including VMs on the same host |
 | `host-to-vm` | Explicit physical hosts | Every placed VM on other hypervisors |
+| `split-vms` | Half the fleet, alternated across placement | The other half, on other hypervisors |
 
 `pps_per_sender` is the total for one sender, shared equally among its assigned
 receivers and processes. Adding a process does not increase the target rate.
@@ -104,6 +105,14 @@ workloads:
       node-a:
         backend: af_packet
 ```
+
+### Split VM traffic from storage
+
+`split-vms` requires `workloads.fio` and an even `placement` total of at least
+two VMs. VMs alternate sender and receiver globally across the placed fleet,
+so each hypervisor normally carries both roles. Every sender connects to every
+receiver on another hypervisor, with its rate shared among them. Senders carry
+no fio volume; fio runs only on receivers.
 
 ## `workloads.fio`
 

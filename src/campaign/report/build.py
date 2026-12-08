@@ -14,7 +14,7 @@ from pathlib import Path
 from statistics import median
 from typing import NamedTuple, cast
 
-from campaign.model.profiles import Window
+from campaign.model.profiles import Window, fio_participant
 from campaign.model.state import RunState, events, now, outstanding, run_dir
 from campaign.model.target import HostTarget, Target
 from campaign.report import plots
@@ -707,7 +707,11 @@ def _storage(
     config = state.config.workloads.fio
     assert config
     numjobs = config.numjobs
-    vms = [t.name for t in state.targets]
+    vms = [
+        t.name
+        for t in state.targets
+        if fio_participant(t.role, state.config.workloads.trex)
+    ]
     trex = state.schedule.trex if state.config.workloads.trex else []
     profiles = []
     for window in state.schedule.fio:

@@ -19,6 +19,7 @@ from openstack.connection import Connection
 from openstack.network.v2.subnet import Subnet
 
 from campaign.model import state as run_state
+from campaign.model.profiles import fio_participant
 from campaign.model.state import ResourceEntry, RunState
 from campaign.model.target import HostTarget, Target
 from constants import BUILD_TIMEOUT_S, CLOUD_RESOURCE_WORKERS
@@ -79,9 +80,18 @@ def metadata_address(conn: Connection, network_id: str) -> str:
 
 
 def check_quota(
-    conn: Connection, count: int, vcpus: int, ram_mb: int, volume_gb: int
+    conn: Connection,
+    count: int,
+    vcpus: int,
+    ram_mb: int,
+    volume_gb: int,
+    volume_count: int | None = None,
 ) -> list[str]:
-    """Report quota that would block the run's servers or volumes."""
+    """Report quota that would block the run's servers or volumes.
+
+    volume_count defaults to count; it differs when not every VM has a volume.
+    """
+    volumes = count if volume_count is None else volume_count
     problems = []
     compute = conn.compute.get_limits().absolute
     if compute.instances_used + count > compute.instances >= 0:
@@ -102,15 +112,15 @@ def check_quota(
     if volume_gb:
         volume = conn.block_storage.get_limits().absolute
         used, limit = volume.total_gigabytes_used, volume.max_total_volume_gigabytes
-        if used + count * volume_gb > limit >= 0:
+        if used + volumes * volume_gb > limit >= 0:
             problems.append(
-                f"Volume quota: {count * volume_gb:,} GiB needed, "
+                f"Volume quota: {volumes * volume_gb:,} GiB needed, "
                 f"{limit - used:,} GiB available"
             )
         used, limit = volume.total_volumes_used, volume.max_total_volumes
-        if used + count > limit >= 0:
+        if used + volumes > limit >= 0:
             problems.append(
-                f"Volume count quota: {count:,} needed, {limit - used:,} available"
+                f"Volume count quota: {volumes:,} needed, {limit - used:,} available"
             )
     return problems
 
@@ -367,7 +377,7 @@ def provision(
             target.mac, target.address = _port_identity(port, plan.ip_version)
             networks.append({"port": port.id})
         volume_id = None
-        if fio:
+        if fio and fio_participant(vm.role, trex):
             assert storage is not None
             volume_id = _create(
                 state,
@@ -452,8 +462,9 @@ def provision(
             "volume attachment",
             sleep,
         )
-        for target in targets:
-            volume = attached[target.name]
+        by_name = {t.name: t for t in targets}
+        for vm_name, volume in attached.items():
+            target = by_name[vm_name]
             target.volume_id = volume.id
             target.volume_type = volume.volume_type
             target.volume_size_gb = volume.size

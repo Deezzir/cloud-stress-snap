@@ -341,7 +341,10 @@ def _place(config: RunConfig, candidates: list[Candidate], plan: RunPlan) -> str
     """Resolve the fleet into plan; return why it cannot be placed, if so."""
     placement, trex = config.placement, config.workloads.trex
     host_mode = trex is not None and trex.mode == "host-to-vm"
+    split_mode = trex is not None and trex.mode == "split-vms"
     total = placement.total
+    if split_mode and (total < 2 or total % 2):
+        return "split-vms needs an even number of at least two VMs"
     reasons = {
         c.host.name: _exclusion(c, plan, trex is not None, placement, not host_mode)
         for c in candidates
@@ -426,9 +429,9 @@ def _place(config: RunConfig, candidates: list[Candidate], plan: RunPlan) -> str
                 focus = by_name.get(trex.focus_host)
                 if focus is None or focus.host.name not in counts:
                     return f"focus host {trex.focus_host} is not in placement.hosts"
-            elif trex.mode != "many-to-many":
+            elif trex.mode not in ("many-to-many", "split-vms"):
                 focus = _rank(chosen)[0]
-    elif trex and trex.mode == "many-to-many":
+    elif trex and trex.mode in ("many-to-many", "split-vms"):
         if total < 2:
             return "trex needs at least two VMs"
         if len(eligible) < 2:
@@ -488,6 +491,8 @@ def _place(config: RunConfig, candidates: list[Candidate], plan: RunPlan) -> str
                 role = "receiver"
             elif trex and trex.mode == "many-to-many":
                 role = "peer"
+            elif trex and trex.mode == "split-vms":
+                role = "sender" if len(vms) % 2 == 0 else "receiver"
             elif trex:
                 sends = host.focus == (trex.mode == "fan-out")
                 role = "sender" if sends else "receiver"
@@ -517,6 +522,25 @@ def _place(config: RunConfig, candidates: list[Candidate], plan: RunPlan) -> str
             return "every receiver needs a source on another hypervisor"
     elif trex and trex.mode == "many-to-many":
         plan.connections = connect_all(vms)
+    elif trex and trex.mode == "split-vms":
+        senders = [v for v in vms if v.role == "sender"]
+        receivers = [v for v in vms if v.role == "receiver"]
+        connections = []
+        for flow_sender in senders:
+            peers = [r for r in receivers if r.host != flow_sender.host]
+            if not peers:
+                return f"{flow_sender.name} has no receiver on another hypervisor"
+            connections += [
+                Connection(
+                    sender=flow_sender.name, receiver=r.name, share=1 / len(peers)
+                )
+                for r in peers
+            ]
+        connected = {c.receiver for c in connections}
+        unreached = [r.name for r in receivers if r.name not in connected]
+        if unreached:
+            return f"{unreached[0]} has no sender on another hypervisor"
+        plan.connections = connections
     elif trex and focus:
         plan.focus = focus.host.name
         plan.connections = connect(

@@ -21,6 +21,7 @@ from campaign.lifecycle import provision
 from campaign.lifecycle.finalize import finalize
 from campaign.lifecycle.provision import PreparationError
 from campaign.model import state as run_state
+from campaign.model.profiles import fio_participant
 from campaign.model.state import RunState
 from campaign.model.target import HostTarget, Target
 from campaign.transport import remote
@@ -159,6 +160,11 @@ class Run:
         """VM and physical-host sources; host sources never enter guest workflows."""
         return [*self.targets("sender"), *self.state.host_senders]
 
+    def fio_targets(self) -> list[Target]:
+        """VMs running fio: every VM, except `split-vms` senders."""
+        trex_config = self.state.config.workloads.trex
+        return [t for t in self.targets() if fio_participant(t.role, trex_config)]
+
     def sender_dir(self, target: Target | HostTarget) -> str:
         """Each sender's run-owned snap directory."""
         if isinstance(target, HostTarget):
@@ -217,14 +223,17 @@ class Run:
 
     def check_quota(self) -> None:
         """Quota for the whole fleet, before any run-owned resource exists."""
-        plan, fio_config = self.state.plan, self.state.config.workloads.fio
+        plan, config = self.state.plan, self.state.config
+        fio_config, trex_config = config.workloads.fio, config.workloads.trex
         flavor = self.conn.compute.get_flavor(plan.flavor_id or "")
+        volume_count = sum(fio_participant(vm.role, trex_config) for vm in plan.vms)
         problems = provision.check_quota(
             self.conn,
             len(plan.vms),
             flavor.vcpus,
             flavor.ram,
             fio_config.volume_size_gib if fio_config else 0,
+            volume_count,
         )
         if problems:
             raise PreparationError("; ".join(problems))
@@ -317,7 +326,9 @@ class Run:
         if target.role in ("receiver", "peer"):
             self.tool(target.name, "nftables", guest.run(("nft", "--version")).strip())
         fio_config = self.state.config.workloads.fio
-        if fio_config:
+        if fio_config and fio_participant(
+            target.role, self.state.config.workloads.trex
+        ):
             version = guest.run(("fio", "--version")).strip()
             if not version.startswith("fio-"):
                 raise PreparationError(f"fio is not available in {target.name}")
@@ -671,9 +682,9 @@ class Run:
             if not fio.prefill_complete(text, size):
                 raise PreparationError(f"the {target.name} prefill did not complete")
 
-        self.each(self.targets(), start)
+        self.each(self.fio_targets(), start)
         deadline = time.monotonic() + budget + 60
-        pending = list(self.targets())
+        pending = list(self.fio_targets())
         while pending:
             if time.monotonic() > deadline:
                 raise PreparationError(f"the prefill took longer than {budget}s")
@@ -742,8 +753,8 @@ class Run:
                 lifetime = int(end - time.time()) + 300
                 self.start_workload(target, "fio", lifetime, command)
 
-            self.each(self.targets(), start_fio)
-            units += [(t, "fio") for t in self.targets()]
+            self.each(self.fio_targets(), start_fio)
+            units += [(t, "fio") for t in self.fio_targets()]
         run_state.event(state.id, "dispatched", late_s=round(time.time() - warm, 1))
         self.note("warm-up")
         self.wait(start - time.time())
