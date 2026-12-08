@@ -4,6 +4,7 @@ finalize.py stops and cleans up afterwards.
 """
 
 import json
+import math
 import re
 import shlex
 import threading
@@ -801,20 +802,29 @@ class Run:
 
     def check_counters(self, target: Target) -> None:
         """Fail the run when a receiver's latest sample lacks fresh counters."""
-        out = self.guests[target.name].run(
-            remote.transport_command(
-                "guest",
-                "latest_sample",
-                f"cloud-stress-{self.short}-sampler",
-                f"{self.guest_dir}/sampler/samples.jsonl",
-            ),
+        command = remote.transport_command(
+            "guest",
+            "latest_sample",
+            f"cloud-stress-{self.short}-sampler",
+            f"{self.guest_dir}/sampler/samples.jsonl",
         )
-        now, _, line = out.strip().partition("\n")
-        try:
-            sample = json.loads(line)
-            age = float(now) - float(sample["t"])
-        except (ValueError, KeyError, TypeError):
-            raise RuntimeError(f"no receive counter samples in {target.name}") from None
+        max_attempts = 4
+        for attempt in range(1, max_attempts + 1):
+            out = self.guests[target.name].run(command)
+            now, _, line = out.strip().partition("\n")
+            try:
+                sample = json.loads(line)
+                age = float(now) - float(sample["t"])
+                if not math.isfinite(age):
+                    raise ValueError("non-finite receive counter sample age")
+                break
+            except (ValueError, KeyError, TypeError, OverflowError):
+                if attempt == max_attempts:
+                    raise RuntimeError(
+                        f"no receive counter samples in {target.name}"
+                    ) from None
+                # The tail read may catch the sampler mid-append.
+                self.wait(SAMPLE_INTERVAL_S["guest"])
         senders = [
             c.sender for c in self.state.plan.connections if c.receiver == target.name
         ]
