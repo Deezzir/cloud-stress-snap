@@ -131,9 +131,7 @@ def rpc_guard_command(table: str, rpc_port: int, processes: int) -> str:
     )
 
 
-def server_command(
-    directory: str, backend: str = "af_packet", *, core_dump: bool = False
-) -> str:
+def server_command(directory: str, backend: str = "af_packet") -> str:
     """Command for the TRex server with one traffic core."""
     app = "native" if backend == "dpdk" else "t-rex-64"
     return remote.transport_command(
@@ -146,7 +144,6 @@ def server_command(
         "1",
         "--no-scapy-server",
         "--no-ofed-check",
-        *(("--allow-coredump",) if core_dump else ()),
         "--cfg",
         f"{directory}/trex_cfg.yaml",
     )

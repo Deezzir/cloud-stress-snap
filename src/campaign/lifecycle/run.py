@@ -484,7 +484,6 @@ class Run:
                 trex.server_command(
                     directory,
                     target.backend if isinstance(target, HostTarget) else "af_packet",
-                    core_dump=capture_cores,
                 ),
                 # Fetch the whole tree once, including the aggregate controller output.
                 evidence=root if index == 0 else None,
