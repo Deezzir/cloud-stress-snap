@@ -389,8 +389,6 @@ class Run:
         sockets = [0] * trex_config.processes
         rpc_port = TREX_RPC_PORT
         root = self.sender_dir(target)
-        capture_cores = self.state.retain and isinstance(target, Target)
-        core_dir = f"{root}-cores" if capture_cores else None
         if isinstance(target, HostTarget):
             self.prepare_host_snap(target)
             preflight = trex.host_preflight_command(
@@ -444,16 +442,6 @@ class Run:
             version.splitlines()[-1] if version else "",
             host=isinstance(target, HostTarget),
         )
-        if core_dir:
-            self.command(
-                target,
-                remote.script_command(
-                    "campaign.workloads",
-                    "files/trex.sh",
-                    "enable_guest_cores",
-                    core_dir,
-                ),
-            )
         self.command(
             target,
             remote.transport_command(
@@ -500,7 +488,6 @@ class Run:
                 ),
                 # Fetch the whole tree once, including the aggregate controller output.
                 evidence=root if index == 0 else None,
-                core_dump=capture_cores,
             )
 
             def ready(index: int = index, directory: str = directory) -> bool:
@@ -548,21 +535,6 @@ class Run:
                 ready,
                 120,
                 f"TRex server {index} start in {target.name}",
-            )
-            if core_dir:
-                self.command(
-                    target,
-                    remote.script_command(
-                        "campaign.workloads",
-                        "files/trex.sh",
-                        "check_guest_cores",
-                        core_dir,
-                        f"{directory}/trex_cfg.yaml",
-                    ),
-                )
-        if core_dir:
-            run_state.event(
-                self.state.id, "trex-core-capture", where=target.name, path=core_dir
             )
 
     def add_counters(self, target: Target) -> None:
@@ -896,8 +868,6 @@ class Run:
         lifetime: int,
         command: str,
         evidence: str | None = "",
-        *,
-        core_dump: bool = False,
     ) -> None:
         """Start a unit and journal where to retrieve its evidence."""
         if isinstance(target, HostTarget):
@@ -915,10 +885,7 @@ class Run:
             self.state.id, "command", unit=unit, where=target.name, command=command
         )
         rc_path = f"{root}/{name}.rc"
-        self.command(
-            target,
-            remote.unit_command(unit, lifetime, command, rc_path, core_dump=core_dump),
-        )
+        self.command(target, remote.unit_command(unit, lifetime, command, rc_path))
         run_state.record(self.state.id, kind, unit, "created", **record)
 
     def wait_workload(

@@ -79,8 +79,6 @@ def unit_command(
     max_runtime_s: int,
     command: str,
     rc_path: str | None = None,
-    *,
-    core_dump: bool = False,
 ) -> str:
     """Build a transient systemd unit command bounded by max_runtime_s.
 
@@ -98,7 +96,6 @@ def unit_command(
                 f"RuntimeMaxSec={max_runtime_s + 30}",
                 "--property",
                 "KillMode=control-group",
-                *(("--property", "LimitCORE=infinity") if core_dump else ()),
             )
         )
         + " "
