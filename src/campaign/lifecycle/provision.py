@@ -16,6 +16,7 @@ import yaml
 from keystoneauth1.exceptions import Unauthorized
 from openstack import exceptions
 from openstack.connection import Connection
+from openstack.network.v2.subnet import Subnet
 
 from campaign.model import state as run_state
 from campaign.model.state import ResourceEntry, RunState
@@ -126,21 +127,77 @@ def _port_identity(port: Any, version: int | None) -> tuple[str, str]:
     raise PreparationError(f"port {port.id} has no IPv{version} address")
 
 
-def _data_subnet(conn: Connection, network_id: str | None, version: int | None) -> str:
+def _data_subnet(
+    conn: Connection, network_id: str | None, version: int | None
+) -> Subnet:
     """The provider network's single subnet of the planned IP family."""
     if version not in (4, 6):
         raise PreparationError(f"the data network has no valid IP family: {version}")
     subnets = sorted(
-        str(subnet.id)
-        for subnet in conn.network.subnets(network_id=network_id, ip_version=version)
+        conn.network.subnets(network_id=network_id, ip_version=version),
+        key=lambda subnet: str(subnet.id),
     )
     if not subnets:
         raise PreparationError(f"the data network has no IPv{version} subnet")
     if len(subnets) > 1:
         raise PreparationError(
-            f"the data network has several IPv{version} subnets: {', '.join(subnets)}"
+            f"the data network has several IPv{version} subnets: "
+            + ", ".join(str(subnet.id) for subnet in subnets)
         )
     return subnets[0]
+
+
+def _check_data_capacity(conn: Connection, state: RunState, subnet: Subnet) -> None:
+    """Fail before any create when the data subnet visibly lacks the run's ports.
+
+    Neutron's counts are a snapshot, not a reservation. The API is admin-only by
+    default, so an unavailable answer is recorded and the run proceeds.
+    """
+    plan = state.plan
+    needed = len(plan.vms) + len(plan.host_senders)
+    record = {"subnet": str(subnet.id), "needed": needed}
+    # SLAAC and DHCPv6-stateless addresses derive from the MAC, not the pool.
+    auto_address_modes = ("slaac", "dhcpv6-stateless")
+    if (
+        subnet.ipv6_address_mode in auto_address_modes
+        or subnet.ipv6_ra_mode in auto_address_modes
+    ):
+        run_state.event(
+            state.id, "data-capacity", **record, unchecked="IPv6 auto-addressing"
+        )
+        return
+    try:
+        availability = conn.network.get_network_ip_availability(plan.network_id or "")
+    except (exceptions.ForbiddenException, exceptions.NotFoundException) as error:
+        run_state.event(
+            state.id,
+            "data-capacity",
+            **record,
+            unchecked=f"IP availability unavailable: HTTP {error.status_code}",
+        )
+        return
+    counts: dict[str, Any] = next(
+        (
+            item
+            for item in availability.subnet_ip_availability or []
+            if item.get("subnet_id") == subnet.id
+        ),
+        {},
+    )
+    total, used = counts.get("total_ips"), counts.get("used_ips")
+    if not isinstance(total, int) or not isinstance(used, int):
+        run_state.event(
+            state.id, "data-capacity", **record, unchecked="subnet not reported"
+        )
+        return
+    available = max(total - used, 0)
+    run_state.event(state.id, "data-capacity", **record, available=available)
+    if available < needed:
+        raise PreparationError(
+            f"Data IP capacity: {needed:,} TRex ports needed, {available:,} "
+            f"addresses available in IPv{plan.ip_version} subnet {subnet.id} "
+            f"of data network {plan.network or plan.network_id}"
+        )
 
 
 def _parallel_create[T, R](
@@ -192,7 +249,11 @@ def provision(
     plan, config = state.plan, state.config
     trex, fio = config.workloads.trex, config.workloads.fio
     source = metadata_address(conn, plan.mgmt_network_id or "")
-    data_subnet = _data_subnet(conn, plan.network_id, plan.ip_version) if trex else ""
+    data_subnet_id = ""
+    if trex:
+        data_subnet = _data_subnet(conn, plan.network_id, plan.ip_version)
+        _check_data_capacity(conn, state, data_subnet)
+        data_subnet_id = data_subnet.id
     volume_type = None if plan.volume_type_implicit else plan.volume_type
     volume_args = {"volume_type": volume_type} if volume_type else {}
     # Workers share these proxies; the SDK creates them lazily on first access.
@@ -232,7 +293,7 @@ def provision(
             lambda n: network.create_port(
                 name=n,
                 network_id=plan.network_id,
-                fixed_ips=[{"subnet_id": data_subnet}],
+                fixed_ips=[{"subnet_id": data_subnet_id}],
                 security_group_ids=[group.id],
                 is_port_security_enabled=True,
             ),
