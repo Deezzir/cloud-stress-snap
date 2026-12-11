@@ -9,16 +9,17 @@ connect_plugs() {
 }
 
 install_guest() {
-    local name=$1 channel=$2
-    shift 2
+    local name=$1 channel=$2 no_watchdog=$3
+    shift 3
     snap install "$name" --channel="$channel"
+    snap set "$name" no-watchdog="$no_watchdog"
     snap refresh --hold "$name"
     connect_plugs "$name" "$@"
     snap list "$name" | awk 'NR==2 {print $2 " rev " $3}'
 }
 
 install_host() {
-    LC_ALL=C snap install "$1" --channel="$2" 2>&1
+    LC_ALL=C snap install "$1" --channel="$2" 2>&1 && snap set "$1" no-watchdog="$3"
 }
 
 load_rules() {

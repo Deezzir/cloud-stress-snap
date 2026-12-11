@@ -92,6 +92,7 @@ class TrexConfig(Strict):
     focus_percent: int | None = Field(default=50, ge=1, le=99, strict=True)
     host_senders: dict[str, HostSenderConfig] = Field(default_factory=dict)
     processes: int = Field(default=1, ge=1, le=64, strict=True)
+    no_watchdog: bool = Field(default=False, strict=True)
     udp_payload_bytes: int = Field(ge=2, le=1400)
     udp_dst_port: int = Field(ge=1, le=65535)
     udp_src_ports: tuple[int, int]

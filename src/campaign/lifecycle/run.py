@@ -350,6 +350,8 @@ class Run:
 
     def prepare_host_snap(self, target: HostTarget) -> None:
         """Reuse an existing installation; journal only our own install attempt."""
+        trex_config = self.state.config.workloads.trex
+        assert trex_config
         inspect = ("snap", "debug", "api", f"/v2/snaps/{TREX_SNAP}")
         if remote.trex_install_date(self.command(target, inspect)) is not None:
             return
@@ -364,6 +366,7 @@ class Run:
                 "install_host",
                 TREX_SNAP,
                 TREX_CHANNEL,
+                str(trex_config.no_watchdog).lower(),
             ),
             timeout=900,
         )
@@ -437,7 +440,7 @@ class Run:
             )
             self.own_dir(target.machine, root)
         else:
-            install = trex.install_command()
+            install = trex.install_command(trex_config)
             run_state.event(
                 self.state.id, "command", where=target.name, command=install
             )

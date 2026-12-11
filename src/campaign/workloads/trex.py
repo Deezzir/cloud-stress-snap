@@ -14,14 +14,15 @@ from probe.models import RunPlan
 FILES = resources.files("campaign.workloads") / "files"
 
 
-def install_command() -> str:
-    """Install the snap, hold refreshes for the run and connect its plugs."""
+def install_command(trex: TrexConfig) -> str:
+    """Install and configure the snap, hold refreshes and connect its plugs."""
     return remote.script_command(
         "campaign.workloads",
         "files/trex.sh",
         "install_guest",
         TREX_SNAP,
         TREX_CHANNEL,
+        str(trex.no_watchdog).lower(),
         *TREX_PLUGS,
     )
 

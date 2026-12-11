@@ -52,6 +52,7 @@ The run fails if Nova places a VM on a different host than planned.
 | `focus_host` | chosen | Hypervisor the traffic fans in to or out of; rejected with `many-to-many`, `split-vms` or `host-to-vm`. |
 | `focus_percent` | `50` | Integer percentage, 1-99, of `placement.vms` on the focus host: receivers in `fan-in`, senders in `fan-out`. Ignored with `placement.hosts`, `many-to-many` or `split-vms`; rejected with `host-to-vm`. |
 | `processes` | `1` | TRex processes per sender, 1–64. |
+| `no_watchdog` | `false` | Sets the `trex-generator` snap option `no-watchdog`, which adds `--no-watchdog` to TRex, when the run installs the snap. |
 | `host_senders` | `{}` | Required for `host-to-vm`: discovered host names mapped to source settings. |
 | `udp_payload_bytes` | `18` | UDP payload size, 2-1400 bytes. |
 | `udp_dst_port` | `33434` | UDP destination port. |
