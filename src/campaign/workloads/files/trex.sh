@@ -19,7 +19,14 @@ install_guest() {
 }
 
 install_host() {
-    LC_ALL=C snap install "$1" --channel="$2" 2>&1 && snap set "$1" no-watchdog="$3"
+    local out
+    out=$(LC_ALL=C snap install "$1" --channel="$2" 2>&1)
+    printf '%s\n' "$out"
+    case "$out" in
+        *' is already installed'*) return 0 ;;
+    esac
+    snap set "$1" no-watchdog="$3"
+    snap refresh --hold "$1"
 }
 
 load_rules() {
